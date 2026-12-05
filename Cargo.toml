@@ -1,0 +1,18 @@
+[package]
+name = "loxi-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Domain-neutral Loxi V1 contracts"
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
+
+[lib]
+path = "src/lib.rs"
+
+[[example]]
+name = "wasm_fixture"
+path = "examples/wasm_fixture.rs"
+crate-type = ["cdylib"]
