@@ -1,30 +1,23 @@
-use crate::canon::{enumeration, record, Result};
+use crate::canon::{check, enumeration, nested, positive, record, Field, Reader, Result, Writer};
 use crate::*;
 
-enumeration!(TaskState { Accepted = 1, Held = 2, DispatchIntent = 3, Dispatched = 4, CancelRequested = 5, Unknown = 6, Completed = 7, Partial = 8, Failed = 9, Cancelled = 10 });
-enumeration!(SlotState { Available = 1, Held = 2, Quarantined = 3 });
-enumeration!(TerminalState { Completed = 1, Partial = 2, Failed = 3, Cancelled = 4 });
-enumeration!(EvidenceKind { NeverEnqueued = 1, OriginalProcessStopped = 2, RecoveredStopped = 3 });
-enumeration!(IdempotencyDecision { New = 1, Existing = 2, Conflict = 3 });
-
-record!(JournalEntry, 30, {
-    key: IdempotencyKey, semantic_digest: Digest, state: TaskState,
-    lease: Option<LeaseId>, revision: u64
-}, |v: &JournalEntry| {
-    if v.revision == 0 { return Err(Error::Invalid); }
-    if v.state == TaskState::Accepted && v.lease.is_some() { return Err(Error::Binding); }
-    if matches!(v.state, TaskState::Held | TaskState::DispatchIntent | TaskState::Dispatched |
-        TaskState::CancelRequested | TaskState::Unknown | TaskState::Completed | TaskState::Partial)
-        && v.lease.is_none() { return Err(Error::Binding); }
-    Ok(())
+enumeration!(TaskState{Accepted=1,Pending=2,Confirmed=3,DispatchIntent=4,Dispatched=5,CancelRequested=6,Unknown=7,Completed=8,Partial=9,Failed=10,Cancelled=11});
+enumeration!(TerminalState{Completed=1,Partial=2,Failed=3,Cancelled=4});
+enumeration!(EvidenceKind{NeverEnqueued=1,OriginalProcessStopped=2,RecoveredStopped=3});
+enumeration!(IdempotencyDecision{New=1,Existing=2,Conflict=3});
+nested!(LeaseKey,{grid:ServiceId,authority_epoch:u64,lease:LeaseId},|v:&LeaseKey|positive(v.authority_epoch));
+record!(JournalEntry,30,{key:IdempotencyKey,semantic_digest:Digest,state:TaskState,lease:Option<LeaseKey>,revision:u64},|v:&JournalEntry|{
+    positive(v.revision)?;
+    check(match v.state{
+        TaskState::Accepted=>v.lease.is_none(),
+        TaskState::Failed|TaskState::Cancelled=>true,
+        _=>v.lease.is_some()
+    })
 });
 impl JournalEntry {
-    /// Caller must atomically compare/insert by key. Existing never redispatches.
     pub fn compare(&self, request: &TaskRequest) -> Result<IdempotencyDecision> {
         self.validate()?;
-        if self.key != request.key {
-            return Err(Error::Binding);
-        }
+        check(self.key == request.key)?;
         Ok(if self.semantic_digest == request.semantic_digest()? {
             IdempotencyDecision::Existing
         } else {
@@ -32,318 +25,614 @@ impl JournalEntry {
         })
     }
 }
-record!(Hold, 31, {
-    key: IdempotencyKey, semantic_digest: Digest, lease: LeaseId,
-    admission_digest: Digest, worker: WorkerId, epoch: EpochId, report: ReportId, connection: ConnectionId, grid: ServiceId,
-    resources: ResourceClaim, recovery_commitment: Digest, fence: u64,
-    slot_state: SlotState
-}, |v: &Hold| {
-    if v.fence == 0 || v.slot_state == SlotState::Available { return Err(Error::Invalid); }
-    Ok(())
+record!(Hold,31,{key:IdempotencyKey,semantic_digest:Digest,grant:GrantId,profile:ProfileRef,lease:LeaseId,invocation:InvocationId,fence:u64,admission_digest:Digest,
+    placement:Placement,resources:ResourceClaim,recovery_commitment:Digest},|v:&Hold|{
+    positive(v.fence)?;
+    check(v.profile.schema.domain==v.key.domain && v.recovery_commitment.0!=[0;32] && v.resources.host==v.placement.host &&
+        v.resources.topology_digest==v.placement.topology_digest && digest(&v.resources)?==v.placement.claim_digest)
 });
 impl Hold {
-    pub fn bind(&self, admission: &Admission) -> Result<()> {
-        crate::encode(self)?;
-        if self.key != admission.key
-            || self.semantic_digest != admission.requirement_digest
-            || self.lease != admission.lease
-            || self.admission_digest != crate::digest(admission)?
-            || self.worker != admission.worker
-            || self.epoch != admission.epoch
-            || self.report != admission.report
-            || self.connection != admission.connection
-            || self.grid != admission.context.audience_id
-            || self.resources != admission.resources
-        {
-            return Err(Error::Binding);
-        }
-        Ok(())
+    pub fn bind(&self, a: &Admission) -> Result<()> {
+        self.validate()?;
+        a.validate()?;
+        check(
+            self.key == a.key
+                && self.semantic_digest == a.requirement_digest
+                && self.grant == a.grant
+                && self.profile == a.profile
+                && self.lease == a.lease
+                && self.invocation == a.invocation
+                && self.fence == a.fence
+                && self.admission_digest == digest(a)?
+                && self.placement == a.placement
+                && self.resources == a.resources,
+        )
     }
 }
-record!(DispatchIntent, 32, {
-    key: IdempotencyKey, lease: LeaseId, hold_digest: Digest, fence: u64,
-    admission_digest: Digest, dispatch_deadline_ms: u64
-}, |v: &DispatchIntent| {
-    if v.fence == 0 || v.dispatch_deadline_ms == 0 { return Err(Error::Invalid); }
-    Ok(())
-});
-impl DispatchIntent {
-    pub fn bind(&self, hold: &Hold, admission: &Admission, now_ms: u64) -> Result<()> {
-        crate::encode(self)?;
-        hold.bind(admission)?;
-        if self.key != hold.key
-            || self.lease != hold.lease
-            || self.hold_digest != crate::digest(hold)?
-            || self.fence != hold.fence
-            || self.admission_digest != hold.admission_digest
-            || self.dispatch_deadline_ms != admission.dispatch_deadline_ms
-            || self.dispatch_deadline_ms <= now_ms
-            || hold.slot_state != SlotState::Held
-        {
-            return Err(Error::Binding);
-        }
-        Ok(())
-    }
-}
-record!(LeaseCorrelation, 33, {
-    key: IdempotencyKey, lease: LeaseId, worker: WorkerId, epoch: EpochId,
-    report: ReportId, connection: ConnectionId, grid: ServiceId, admission_digest: Digest, resources_digest: Digest, fence: u64
-}, |v: &LeaseCorrelation| {
-    if v.fence == 0 { return Err(Error::Invalid); }
-    Ok(())
+record!(LeaseCorrelation,33,{key:IdempotencyKey,semantic_digest:Digest,grant:GrantId,profile:ProfileRef,lease:LeaseId,invocation:InvocationId,fence:u64,admission_digest:Digest,
+    hold_digest:Digest,placement:Placement,resources_digest:Digest,recovery_commitment:Digest},|v:&LeaseCorrelation|{
+    positive(v.fence)?;
+    check(v.profile.schema.domain==v.key.domain && v.resources_digest==v.placement.claim_digest && v.recovery_commitment.0!=[0;32])
 });
 impl LeaseCorrelation {
-    pub fn from_hold(hold: &Hold) -> Result<Self> {
-        crate::encode(hold)?;
+    pub fn from_hold(h: &Hold) -> Result<Self> {
+        h.validate()?;
         Ok(Self {
-            key: hold.key.clone(),
-            lease: hold.lease,
-            worker: hold.worker,
-            epoch: hold.epoch,
-            report: hold.report,
-            connection: hold.connection,
-            grid: hold.grid,
-            admission_digest: hold.admission_digest,
-            resources_digest: crate::digest(&hold.resources)?,
-            fence: hold.fence,
+            key: h.key.clone(),
+            semantic_digest: h.semantic_digest,
+            grant: h.grant,
+            profile: h.profile.clone(),
+            lease: h.lease,
+            invocation: h.invocation,
+            fence: h.fence,
+            admission_digest: h.admission_digest,
+            hold_digest: digest(h)?,
+            placement: h.placement.clone(),
+            resources_digest: digest(&h.resources)?,
+            recovery_commitment: h.recovery_commitment,
         })
     }
-}
-record!(TerminalAck, 34, {
-    correlation: LeaseCorrelation, terminal: TerminalState,
-    evidence: EvidenceKind, evidence_digest: Digest, result: Option<Digest>
-}, |v: &TerminalAck| {
-    if v.evidence != EvidenceKind::OriginalProcessStopped ||
-        matches!(v.terminal, TerminalState::Completed | TerminalState::Partial) != v.result.is_some() {
-        return Err(Error::Binding);
+    pub fn lease_key(&self) -> LeaseKey {
+        LeaseKey {
+            grid: self.placement.grid,
+            authority_epoch: self.placement.authority_epoch,
+            lease: self.lease,
+        }
     }
-    Ok(())
+}
+record!(ConfirmRequest,61,{correlation:LeaseCorrelation,expected_custody_rev:u64,deadline_ms:u64},|v:&ConfirmRequest|{
+    positive(v.deadline_ms)?;positive(v.expected_custody_rev)?;
+    check(v.expected_custody_rev==v.correlation.placement.expected_custody_rev)
 });
-record!(Reconciliation, 35, {
-    correlation: LeaseCorrelation, recovery_binding_digest: Digest,
-    recovery_commitment: Digest, evidence: EvidenceKind, evidence_digest: Digest
-}, |v: &Reconciliation| {
-    if v.evidence != EvidenceKind::RecoveredStopped { return Err(Error::Binding); }
-    Ok(())
+impl ConfirmRequest {
+    pub fn bind(&self, h: &Hold, a: &Admission) -> Result<()> {
+        self.validate()?;
+        h.bind(a)?;
+        check(
+            self.correlation == LeaseCorrelation::from_hold(h)?
+                && self.expected_custody_rev == a.placement.expected_custody_rev
+                && self.deadline_ms == a.dispatch_deadline_ms,
+        )
+    }
+    pub fn live(&self, now: u64) -> Result<()> {
+        self.validate()?;
+        if now >= self.deadline_ms {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
+enumeration!(ConfirmationOutcomeKind{Confirmed=1,NeverConfirmed=2});
+record!(NodeConfirmation,62,{correlation:LeaseCorrelation,request_digest:Digest,previous_custody_rev:u64,committed_custody_rev:u64,outcome:ConfirmationOutcomeKind,
+    committed_ms:u64,evidence_digest:Digest,recovery_fence_digest:Option<Digest>},|v:&NodeConfirmation|{
+    positive(v.previous_custody_rev)?;positive(v.committed_ms)?;
+    check(v.committed_custody_rev==v.previous_custody_rev.checked_add(1).ok_or(Error::Overflow)?
+        && (v.outcome!=ConfirmationOutcomeKind::Confirmed || (v.recovery_fence_digest.is_none() && v.previous_custody_rev==v.correlation.placement.expected_custody_rev)))
 });
-impl Reconciliation {
+/// Exact historical signed recovery request; authentication and the durable
+/// no-effect barrier are mandatory outside Core. This is not a fresh confirmation.
+pub struct RecoveryFenceEvidence<'a> {
+    pub fence: &'a SignedControl,
+    pub recovery: &'a SignedRecoveryBinding,
+}
+impl NodeConfirmation {
     pub fn bind(
         &self,
-        recovery: &RecoveryBinding,
-        hold: &Hold,
-        policy: &DomainPolicy,
-        now_ms: u64,
+        request: &ConfirmRequest,
+        h: &Hold,
+        a: &Admission,
+        recovery: Option<&RecoveryFenceEvidence<'_>>,
     ) -> Result<()> {
-        crate::encode(self)?;
-        recovery.bind(hold, policy, now_ms)?;
-        if self.correlation != LeaseCorrelation::from_hold(hold)?
-            || self.recovery_commitment != hold.recovery_commitment
-            || self.recovery_binding_digest != crate::digest(recovery)?
+        self.validate()?;
+        request.bind(h, a)?;
+        check(
+            self.correlation == request.correlation
+                && self.request_digest == digest(request)?
+                && self.committed_ms >= a.context.validity.issued_ms,
+        )?;
+        match (self.outcome, self.recovery_fence_digest, recovery) {
+            (ConfirmationOutcomeKind::Confirmed, None, None) => check(
+                self.previous_custody_rev == request.expected_custody_rev
+                    && self.committed_ms < request.deadline_ms,
+            ),
+            (ConfirmationOutcomeKind::NeverConfirmed, None, None) => {
+                check(self.committed_ms < request.deadline_ms)
+            }
+            (ConfirmationOutcomeKind::NeverConfirmed, Some(d), Some(e)) => {
+                e.fence.validate()?;
+                e.recovery.validate()?;
+                let ControlBody::RecoveryFenceRequest(f) = &e.fence.message.body else {
+                    return Err(Error::Binding);
+                };
+                f.bind_original(h, request, e.recovery)?;
+                check(d == digest(f)?)?;
+                e.fence
+                    .message
+                    .context
+                    .validity
+                    .live(self.committed_ms, 0)?;
+                e.recovery.body.context.validity.live(self.committed_ms, 0)
+            }
+            _ => Err(Error::Binding),
+        }
+    }
+}
+/// The only runtime deadline derivation, from the original durable intent time,
+/// never a delayed start or new clock window.
+pub fn runtime_deadline(
+    request: &TaskRequest,
+    admission: &Admission,
+    intent_ms: u64,
+) -> Result<u64> {
+    request.validate()?;
+    admission.validate()?;
+    check(
+        request.key == admission.key
+            && request.semantic_digest()? == admission.requirement_digest
+            && request.requirement.profile == admission.profile
+            && request.requirement.operation == admission.operation,
+    )?;
+    request.requirement.window.live(intent_ms, 0)?;
+    admission.context.validity.live(intent_ms, 0)?;
+    let d = intent_ms
+        .checked_add(request.requirement.policy.max_runtime_ms)
+        .ok_or(Error::Overflow)?
+        .min(request.requirement.window.expires_ms)
+        .min(admission.dispatch_deadline_ms);
+    if d <= intent_ms {
+        return Err(Error::Invalid);
+    }
+    Ok(d)
+}
+record!(DispatchIntent,32,{correlation:LeaseCorrelation,confirmation_digest:Digest,confirmed_custody_rev:u64,dispatch_deadline_ms:u64,intent_ms:u64,runtime_deadline_ms:u64},|v:&DispatchIntent|{
+    positive(v.confirmed_custody_rev)?;positive(v.intent_ms)?;
+    check(v.runtime_deadline_ms>v.intent_ms && v.runtime_deadline_ms<=v.dispatch_deadline_ms)
+});
+impl DispatchIntent {
+    pub fn bind(
+        &self,
+        h: &Hold,
+        a: &Admission,
+        task: &TaskRequest,
+        request: &ConfirmRequest,
+        confirmation: &NodeConfirmation,
+    ) -> Result<()> {
+        self.validate()?;
+        confirmation.bind(request, h, a, None)?;
+        check(
+            confirmation.outcome == ConfirmationOutcomeKind::Confirmed
+                && self.correlation == request.correlation
+                && self.confirmation_digest == digest(confirmation)?
+                && self.confirmed_custody_rev == confirmation.committed_custody_rev
+                && self.dispatch_deadline_ms == a.dispatch_deadline_ms
+                && self.intent_ms >= confirmation.committed_ms
+                && self.runtime_deadline_ms == runtime_deadline(task, a, self.intent_ms)?,
+        )
+    }
+    pub fn live(&self, now: u64) -> Result<()> {
+        self.validate()?;
+        if now < self.intent_ms
+            || now >= self.runtime_deadline_ms
+            || now >= self.dispatch_deadline_ms
         {
-            return Err(Error::Binding);
+            return Err(Error::Invalid);
         }
         Ok(())
     }
 }
-record!(NoDispatchProof, 36, {
-    correlation: LeaseCorrelation, intent_digest: Option<Digest>,
-    evidence: EvidenceKind, evidence_digest: Digest
-}, |v: &NoDispatchProof| {
-    if v.evidence != EvidenceKind::NeverEnqueued { return Err(Error::Binding); }
-    Ok(())
+record!(StartCommand,63,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Digest,dispatch_deadline_ms:u64,runtime_deadline_ms:u64},|v:&StartCommand|{
+    positive(v.runtime_deadline_ms)?;check(v.runtime_deadline_ms<=v.dispatch_deadline_ms)
 });
-impl NoDispatchProof {
-    /// Match the durable recorded intent (if any). Absence is not evidence:
-    /// the verifier must prove that no enqueue could have escaped.
-    pub fn bind(&self, hold: &Hold, intent: Option<&DispatchIntent>) -> Result<()> {
-        crate::encode(self)?;
-        if self.correlation != LeaseCorrelation::from_hold(hold)?
-            || self.intent_digest != intent.map(crate::digest).transpose()?
-            || intent.is_some_and(|i| {
-                i.key != hold.key
-                    || i.lease != hold.lease
-                    || i.fence != hold.fence
-                    || i.admission_digest != hold.admission_digest
-            })
-        {
-            return Err(Error::Binding);
+impl StartCommand {
+    pub fn bind(
+        &self,
+        h: &Hold,
+        a: &Admission,
+        task: &TaskRequest,
+        request: &ConfirmRequest,
+        c: &NodeConfirmation,
+        i: &DispatchIntent,
+    ) -> Result<()> {
+        self.validate()?;
+        i.bind(h, a, task, request, c)?;
+        check(
+            self.correlation == i.correlation
+                && self.confirmation_digest == i.confirmation_digest
+                && self.intent_digest == digest(i)?
+                && self.dispatch_deadline_ms == i.dispatch_deadline_ms
+                && self.runtime_deadline_ms == i.runtime_deadline_ms,
+        )
+    }
+    pub fn live(&self, now: u64) -> Result<()> {
+        self.validate()?;
+        if now >= self.runtime_deadline_ms || now >= self.dispatch_deadline_ms {
+            return Err(Error::Invalid);
         }
         Ok(())
     }
 }
-record!(SettlementReceipt, 37, {
-    correlation: LeaseCorrelation, receipt: ReceiptId,
-    proof_digest: Digest, evidence_digest: Digest, evidence: EvidenceKind, settled_ms: u64
-}, |v: &SettlementReceipt| {
-    if v.settled_ms == 0 { return Err(Error::Invalid); }
-    Ok(())
+record!(CancelCommand,64,{correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,intent_digest:Option<Digest>,request:RequestId},|v:&CancelCommand|{
+    check(v.intent_digest.is_none() || v.confirmation_digest.is_some())
 });
-/// An observation cannot settle a hold. In particular timeout, cancel, disconnect,
-/// auth expiry, process restart, and absent ACK are never release evidence.
+impl CancelCommand {
+    pub fn bind(
+        &self,
+        h: &Hold,
+        c: Option<&NodeConfirmation>,
+        i: Option<&DispatchIntent>,
+    ) -> Result<()> {
+        self.validate()?;
+        let corr = LeaseCorrelation::from_hold(h)?;
+        if let Some(c) = c {
+            c.validate()?;
+            check(c.correlation == corr && c.outcome == ConfirmationOutcomeKind::Confirmed)?
+        }
+        if let Some(i) = i {
+            i.validate()?;
+            check(
+                i.correlation == corr
+                    && Some(i.confirmation_digest) == c.map(digest).transpose()?,
+            )?
+        }
+        check(
+            self.correlation == corr
+                && self.confirmation_digest == c.map(digest).transpose()?
+                && self.intent_digest == i.map(digest).transpose()?,
+        )
+    }
+}
+record!(RecoveryFenceRequest,73,{correlation:LeaseCorrelation,confirm_request_digest:Digest,recovery_binding_digest:Digest},|_:&RecoveryFenceRequest|Ok(()));
+impl RecoveryFenceRequest {
+    fn bind_original(
+        &self,
+        h: &Hold,
+        request: &ConfirmRequest,
+        r: &SignedRecoveryBinding,
+    ) -> Result<()> {
+        self.validate()?;
+        request.validate()?;
+        r.validate()?;
+        let corr = LeaseCorrelation::from_hold(h)?;
+        check(
+            self.correlation == corr
+                && request.correlation == corr
+                && self.confirm_request_digest == digest(request)?
+                && self.recovery_binding_digest == digest(r)?
+                && r.body.correlation == corr
+                && r.body.confirmation_digest.is_none()
+                && r.body.intent_digest.is_none()
+                && r.body.proof_digest == h.recovery_commitment,
+        )
+    }
+    pub fn bind(
+        &self,
+        h: &Hold,
+        a: &Admission,
+        request: &ConfirmRequest,
+        r: &SignedRecoveryBinding,
+        policy: &DomainPolicy,
+        now: u64,
+    ) -> Result<()> {
+        request.bind(h, a)?;
+        self.bind_original(h, request, r)?;
+        r.body.bind(h, None, None, policy, now)
+    }
+}
+record!(TerminalAck,34,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Digest,terminal:TerminalState,evidence:EvidenceKind,
+    evidence_digest:Digest,result:Option<Digest>,stopped_custody_rev:u64,stopped_ms:u64},|v:&TerminalAck|{
+    positive(v.stopped_custody_rev)?;positive(v.stopped_ms)?;
+    check(v.evidence==EvidenceKind::OriginalProcessStopped && matches!(v.terminal,TerminalState::Completed|TerminalState::Partial)==v.result.is_some())
+});
+record!(Reconciliation,35,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Option<Digest>,recovery_binding_digest:Digest,recovery_commitment:Digest,
+    evidence:EvidenceKind,evidence_digest:Digest,stopped_custody_rev:u64,stopped_ms:u64},|v:&Reconciliation|{
+    positive(v.stopped_custody_rev)?;positive(v.stopped_ms)?;
+    check(v.evidence==EvidenceKind::RecoveredStopped && v.recovery_commitment==v.correlation.recovery_commitment)
+});
+record!(NoDispatchProof,36,{correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,rejection_digest:Option<Digest>,intent_digest:Option<Digest>,
+    evidence:EvidenceKind,evidence_digest:Digest,stopped_custody_rev:u64,stopped_ms:u64},|v:&NoDispatchProof|{
+    positive(v.stopped_custody_rev)?;positive(v.stopped_ms)?;
+    check(v.evidence==EvidenceKind::NeverEnqueued && v.confirmation_digest.is_some()!=v.rejection_digest.is_some()
+        && (v.confirmation_digest.is_some()||v.intent_digest.is_none()))
+});
+record!(SettlementReceipt,37,{correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,intent_digest:Option<Digest>,receipt:ReceiptId,proof_digest:Digest,
+    evidence_digest:Digest,evidence:EvidenceKind,stopped_custody_rev:u64,settled_ms:u64},|v:&SettlementReceipt|{
+    positive(v.stopped_custody_rev)?;positive(v.settled_ms)?;
+    check(match v.evidence{
+        EvidenceKind::OriginalProcessStopped=>v.confirmation_digest.is_some() && v.intent_digest.is_some(),
+        EvidenceKind::RecoveredStopped=>v.confirmation_digest.is_some(),
+        EvidenceKind::NeverEnqueued=>v.confirmation_digest.is_some() || v.intent_digest.is_none()
+    })
+});
+/// Original records supplied by the actual journal and authenticated by the
+/// release verifier. Historical binding does not revive expired credentials.
+pub struct ReleaseRecords<'a> {
+    pub task: &'a TaskRequest,
+    pub admission: &'a Admission,
+    pub confirm_request: &'a SignedControl,
+    pub confirmation: Option<&'a SignedControl>,
+    pub intent: Option<&'a DispatchIntent>,
+    pub recovery: Option<&'a SignedRecoveryBinding>,
+    pub recovery_fence: Option<&'a SignedControl>,
+}
+/// A signed envelope of the exact expected role. No unsigned proof type or
+/// absence of a record is authority to release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseProof {
-    Ack(TerminalAck),
-    Recovery(Reconciliation),
-    NeverDispatched(NoDispatchProof),
+    Ack(SignedControl),
+    Recovery(SignedControl),
+    NeverDispatched(SignedControl),
+}
+struct ProofFields<'a> {
+    correlation: &'a LeaseCorrelation,
+    confirmation: Option<Digest>,
+    intent: Option<Digest>,
+    evidence: EvidenceKind,
+    evidence_digest: Digest,
+    rev: u64,
+    ms: u64,
 }
 impl ReleaseProof {
+    pub fn signed(&self) -> &SignedControl {
+        match self {
+            Self::Ack(p) | Self::Recovery(p) | Self::NeverDispatched(p) => p,
+        }
+    }
+    fn fields(&self) -> Result<ProofFields<'_>> {
+        self.signed().validate()?;
+        match (self, &self.signed().message.body) {
+            (Self::Ack(_), ControlBody::TerminalAck(p)) => Ok(ProofFields {
+                correlation: &p.correlation,
+                confirmation: Some(p.confirmation_digest),
+                intent: Some(p.intent_digest),
+                evidence: p.evidence,
+                evidence_digest: p.evidence_digest,
+                rev: p.stopped_custody_rev,
+                ms: p.stopped_ms,
+            }),
+            (Self::Recovery(_), ControlBody::Reconciliation(p)) => Ok(ProofFields {
+                correlation: &p.correlation,
+                confirmation: Some(p.confirmation_digest),
+                intent: p.intent_digest,
+                evidence: p.evidence,
+                evidence_digest: p.evidence_digest,
+                rev: p.stopped_custody_rev,
+                ms: p.stopped_ms,
+            }),
+            (Self::NeverDispatched(_), ControlBody::NoDispatchProof(p)) => Ok(ProofFields {
+                correlation: &p.correlation,
+                confirmation: p.confirmation_digest,
+                intent: p.intent_digest,
+                evidence: p.evidence,
+                evidence_digest: p.evidence_digest,
+                rev: p.stopped_custody_rev,
+                ms: p.stopped_ms,
+            }),
+            _ => Err(Error::Binding),
+        }
+    }
     pub fn proof_digest(&self) -> Result<Digest> {
-        match self {
-            Self::Ack(p) => crate::digest(p),
-            Self::Recovery(p) => crate::digest(p),
-            Self::NeverDispatched(p) => crate::digest(p),
-        }
+        self.fields()?;
+        digest(self.signed())
     }
-    pub fn evidence(&self) -> (EvidenceKind, Digest) {
-        match self {
-            Self::Ack(p) => (p.evidence, p.evidence_digest),
-            Self::Recovery(p) => (p.evidence, p.evidence_digest),
-            Self::NeverDispatched(p) => (p.evidence, p.evidence_digest),
-        }
+    pub fn correlation(&self) -> Result<&LeaseCorrelation> {
+        Ok(self.fields()?.correlation)
     }
-    pub fn correlation(&self) -> &LeaseCorrelation {
-        match self {
-            Self::Ack(p) => &p.correlation,
-            Self::Recovery(p) => &p.correlation,
-            Self::NeverDispatched(p) => &p.correlation,
-        }
+    pub fn evidence(&self) -> Result<(EvidenceKind, Digest)> {
+        let f = self.fields()?;
+        Ok((f.evidence, f.evidence_digest))
     }
-    pub fn matches_hold(&self, hold: &Hold) -> Result<()> {
-        match self {
-            Self::Ack(p) => {
-                crate::encode(p)?;
-            }
-            Self::Recovery(p) => {
-                crate::encode(p)?;
-                if p.recovery_commitment != hold.recovery_commitment {
-                    return Err(Error::Binding);
-                }
-            }
-            Self::NeverDispatched(p) => {
-                crate::encode(p)?;
-            }
-        }
-        if *self.correlation() != LeaseCorrelation::from_hold(hold)? {
+    pub fn matches_hold(&self, h: &Hold, r: &ReleaseRecords<'_>) -> Result<()> {
+        let f = self.fields()?;
+        h.bind(r.admission)?;
+        check(
+            f.correlation == &LeaseCorrelation::from_hold(h)?
+                && r.task.key == h.key
+                && r.task.semantic_digest()? == h.semantic_digest,
+        )?;
+        r.confirm_request.validate()?;
+        let ControlBody::ConfirmRequest(request) = &r.confirm_request.message.body else {
             return Err(Error::Binding);
+        };
+        request.bind(h, r.admission)?;
+        let signed_confirmation = r.confirmation.ok_or(Error::Binding)?;
+        signed_confirmation.validate()?;
+        let ControlBody::NodeConfirmation(c) = &signed_confirmation.message.body else {
+            return Err(Error::Binding);
+        };
+        let fence = match (r.recovery_fence, r.recovery, c.recovery_fence_digest) {
+            (Some(f), Some(b), Some(_)) => Some(RecoveryFenceEvidence {
+                fence: f,
+                recovery: b,
+            }),
+            (None, _, None) => None,
+            _ => return Err(Error::Binding),
+        };
+        c.bind(request, h, r.admission, fence.as_ref())?;
+        check(r.confirm_request.message.context.validity.issued_ms <= c.committed_ms)?;
+        if let Some(e) = &fence {
+            check(
+                e.fence.message.context.validity.issued_ms
+                    >= r.confirm_request.message.context.validity.issued_ms,
+            )?;
         }
-        Ok(())
+        if c.recovery_fence_digest.is_none() {
+            r.confirm_request
+                .message
+                .context
+                .validity
+                .live(c.committed_ms, 0)?
+        }
+        if let Some(i) = r.intent {
+            i.bind(h, r.admission, r.task, request, c)?;
+        }
+        check(
+            f.intent == r.intent.map(digest).transpose()?
+                && f.ms >= c.committed_ms
+                && r.intent.is_none_or(|i| f.ms >= i.intent_ms),
+        )?;
+        match (&self.signed().message.body, c.outcome) {
+            (ControlBody::TerminalAck(_), ConfirmationOutcomeKind::Confirmed) => check(
+                r.intent.is_some()
+                    && f.confirmation == Some(digest(c)?)
+                    && f.rev > c.committed_custody_rev,
+            ),
+            (ControlBody::Reconciliation(p), ConfirmationOutcomeKind::Confirmed) => {
+                let recovery = r.recovery.ok_or(Error::Binding)?;
+                recovery.validate()?;
+                recovery
+                    .body
+                    .context
+                    .validity
+                    .live(self.signed().message.context.validity.issued_ms, 0)?;
+                check(
+                    f.confirmation == Some(digest(c)?)
+                        && f.rev > c.committed_custody_rev
+                        && p.recovery_binding_digest == digest(recovery)?
+                        && p.recovery_commitment == h.recovery_commitment
+                        && recovery.body.correlation == *f.correlation
+                        && recovery.body.confirmation_digest == f.confirmation
+                        && recovery.body.intent_digest == f.intent
+                        && recovery.body.proof_digest == h.recovery_commitment,
+                )
+            }
+            (ControlBody::NoDispatchProof(p), ConfirmationOutcomeKind::Confirmed) => check(
+                f.confirmation == Some(digest(c)?)
+                    && p.rejection_digest.is_none()
+                    && f.rev > c.committed_custody_rev,
+            ),
+            (ControlBody::NoDispatchProof(p), ConfirmationOutcomeKind::NeverConfirmed) => check(
+                f.confirmation.is_none()
+                    && p.rejection_digest == Some(digest(c)?)
+                    && r.intent.is_none()
+                    && f.rev >= c.committed_custody_rev,
+            ),
+            _ => Err(Error::Binding),
+        }
     }
 }
 impl SettlementReceipt {
-    pub fn matches_proof(&self, proof: &ReleaseProof) -> Result<()> {
+    pub fn matches_proof(&self, p: &ReleaseProof) -> Result<()> {
         self.validate()?;
-        if &self.correlation != proof.correlation()
-            || self.proof_digest != proof.proof_digest()?
-            || (self.evidence, self.evidence_digest) != proof.evidence()
-        {
-            return Err(Error::Binding);
-        }
-        Ok(())
+        let f = p.fields()?;
+        check(
+            &self.correlation == f.correlation
+                && self.confirmation_digest == f.confirmation
+                && self.intent_digest == f.intent
+                && self.proof_digest == p.proof_digest()?
+                && self.evidence == f.evidence
+                && self.evidence_digest == f.evidence_digest
+                && self.stopped_custody_rev == f.rev
+                && self.settled_ms >= f.ms
+                && self.settled_ms >= p.signed().message.context.validity.issued_ms,
+        )
     }
 }
-/// Only a newly committed admission can create a hold. Existing, conflict,
-/// replay and denied outcomes convey no authority to dispatch.
+/// Logical Grid outcomes. Only Pending creates a new logical charge; none
+/// authorizes a physical effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmissionOutcome {
-    Held(Hold),
+    Pending(Hold),
     Existing,
     Conflict,
     CredentialReplay,
     Denied,
 }
-
-/// Runtime contract, not a storage implementation. All transitions must be
-/// durable and atomic across journal, physical resource atoms, fences and receipt.
-/// A returned error never authorizes release or dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmationOutcome {
+    Confirmed,
+    Existing,
+    NeverConfirmed,
+    Conflict,
+}
+/// Actual Grid journal, not a physical store or implementation. Verified values
+/// must bind exact bodies and current authority; commit before sending any effect.
 pub trait DurableJournal {
     type Error;
     type VerifiedOwner;
     type VerifiedAdmission;
+    type AuthenticatedPlacement;
+    type VerifiedControl;
     type VerifiedRelease;
-    /// Opaque, single-use, non-reconstructible authority to attempt enqueue.
-    /// Never serialize or restore this permit after restart.
     type DispatchPermit;
-    /// One linearization point: revalidate current owner/issuer/key/policy,
-    /// revocation watermark, membership, report, deadlines and physical capacity;
-    /// consume issuer+jti and stable key/digest, lease ID, tombstone and acquire
-    /// all physical atoms/fences in one durable transaction. Derive replay key
-    /// from the verified OwnerGrant bound to the admission, never caller input.
-    /// No separate claim
-    /// or hold API. Existing (including a renewed grant) never creates a hold.
-    /// Valid but denied fresh admissions retain a non-dispatchable tombstone.
     fn admit(
         &mut self,
         task: &TaskRequest,
         owner: &Self::VerifiedOwner,
         admission: &Self::VerifiedAdmission,
+        placement: &Self::AuthenticatedPlacement,
     ) -> core::result::Result<AdmissionOutcome, Self::Error>;
     fn entry(
         &self,
         key: &IdempotencyKey,
         owner: &Self::VerifiedOwner,
     ) -> core::result::Result<Option<JournalEntry>, Self::Error>;
-    /// Persist and flush the single dispatch intent before any I/O; revalidate
-    /// all current authorization, membership, report, expiry and owned capacity
-    /// after persistence. Existing intent/ambiguous result never issues a permit.
-    /// The actual enqueue gate must revalidate again at its serialized boundary.
+    /// Original role5 exact signed bytes durable before send; role6 only original pending record.
+    fn record_confirmation(
+        &mut self,
+        hold: &Hold,
+        request: &Self::VerifiedControl,
+        confirmation: &Self::VerifiedControl,
+    ) -> core::result::Result<ConfirmationOutcome, Self::Error>;
+    /// Actual Confirmed + exact D; durable intent before single-use send permit.
     fn record_intent(
         &mut self,
         hold: &Hold,
         intent: &DispatchIntent,
         admission: &Self::VerifiedAdmission,
+        confirmation: &Self::VerifiedControl,
     ) -> core::result::Result<Self::DispatchPermit, Self::Error>;
-    /// Durable correlation; no second enqueue allowed after ambiguous result.
     fn mark_dispatched(
         &mut self,
         correlation: &LeaseCorrelation,
     ) -> core::result::Result<(), Self::Error>;
-    /// Cancellation signals intent only; never release.
     fn cancel(&mut self, correlation: &LeaseCorrelation) -> core::result::Result<(), Self::Error>;
     fn quarantine(
         &mut self,
         correlation: &LeaseCorrelation,
     ) -> core::result::Result<(), Self::Error>;
-    /// CAS against the live fence; persist receipt before freeing. Duplicate
-    /// proof returns only the same receipt, never releases a newer fence.
+    /// Persist exact signed receipt with settlement before freeing G; duplicates only exact receipt.
     fn settle(
         &mut self,
         proof: &Self::VerifiedRelease,
-    ) -> core::result::Result<SettlementReceipt, Self::Error>;
+    ) -> core::result::Result<SignedControl, Self::Error>;
     fn receipt(
         &self,
         correlation: &LeaseCorrelation,
         proof: &Self::VerifiedRelease,
-    ) -> core::result::Result<Option<SettlementReceipt>, Self::Error>;
+    ) -> core::result::Result<Option<SignedControl>, Self::Error>;
 }
-
-/// Transport boundary for the one permit produced by the durable journal.
-/// Implementors consume it once, revalidate the complete live binding (including
-/// revocation) serialized with enqueue, and never retry or release on ambiguity.
-/// A known no-enqueue needs positive proof; no implicit rollback.
 pub trait DispatchGate {
     type Permit;
     type Error;
-    fn enqueue_once(&mut self, permit: Self::Permit) -> core::result::Result<(), Self::Error>;
+    /// Consume opaque single-use Grid send permit; live auth checked again.
+    /// Send is not physical enqueue and ambiguity is never replay.
+    fn send_once(&mut self, permit: Self::Permit) -> core::result::Result<(), Self::Error>;
 }
-
-/// Local durable worker dedup record (not a new wire type). Its key/lease/digests
-/// are derived from the verified assignment and existing Hold/LeaseCorrelation.
-/// Index by stable task key and separately unique lease, never by process epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerInvocationKey {
     pub key: IdempotencyKey,
-    pub lease: LeaseId,
+    pub lease: LeaseKey,
+    pub invocation: InvocationId,
+    pub host: HostId,
+    pub fence: u64,
     pub semantic_digest: Digest,
     pub admission_digest: Digest,
+    pub resources_digest: Digest,
+    pub hold_digest: Digest,
 }
 impl WorkerInvocationKey {
-    pub fn from_hold(hold: &Hold) -> Result<Self> {
-        hold.validate()?;
+    pub fn from_hold(h: &Hold) -> Result<Self> {
+        let c = LeaseCorrelation::from_hold(h)?;
         Ok(Self {
-            key: hold.key.clone(),
-            lease: hold.lease,
-            semantic_digest: hold.semantic_digest,
-            admission_digest: hold.admission_digest,
+            lease: c.lease_key(),
+            key: c.key,
+            invocation: c.invocation,
+            host: c.placement.host,
+            fence: c.fence,
+            semantic_digest: c.semantic_digest,
+            admission_digest: c.admission_digest,
+            resources_digest: c.resources_digest,
+            hold_digest: c.hold_digest,
         })
     }
 }
@@ -352,31 +641,77 @@ pub enum InvocationOutcome<P> {
     Existing,
     Conflict,
 }
-/// Runtime contract only. Before any adapter invocation, persist and flush
-/// the dedup claim across process restart. An existing key or lease never
-/// produces another permit; a changed lease/digest/binding is a conflict.
-/// Ambiguous execution remains unknown and fenced, not automatically replayed.
-/// The adapter consumes the opaque permit once after live authorization/fence
-/// revalidation at the invocation boundary; never reconstruct it after restart.
-pub trait WorkerInvocationJournal {
-    type VerifiedAssignment;
-    type InvocationPermit;
+/// Only the actual Node authority implements this seam. G_original is signed
+/// Grid evidence; the Node checks its own live N, not a second Grid journal.
+/// No default or serializable permit; durable barrier before prepare/start.
+pub trait NodeCustody {
     type Error;
+    type VerifiedOwner;
+    type VerifiedAdmission;
+    type VerifiedControl;
+    type VerifiedRecovery;
+    type VerifiedRelease;
+    type InvocationPermit;
+    fn confirm(
+        &mut self,
+        hold: &Hold,
+        request: &Self::VerifiedControl,
+        owner: &Self::VerifiedOwner,
+        admission: &Self::VerifiedAdmission,
+        inputs: &BindingInputs<'_>,
+        evidence: &PlacementEvidence<'_>,
+    ) -> core::result::Result<SignedControl, Self::Error>;
+    /// Fresh recovery role13 plus original role5 historical evidence; barrier
+    /// before signing rejection. A lost positive ACK is not NeverConfirmed.
+    fn fence_never_confirmed(
+        &mut self,
+        hold: &Hold,
+        original_request: &Self::VerifiedControl,
+        recovery: &Self::VerifiedRecovery,
+        fence: &Self::VerifiedControl,
+    ) -> core::result::Result<SignedControl, Self::Error>;
     fn claim_invocation(
         &mut self,
         key: &WorkerInvocationKey,
-        assignment: &Self::VerifiedAssignment,
+        hold: &Hold,
+        confirmation: &Self::VerifiedControl,
+        intent: &DispatchIntent,
+        start: &Self::VerifiedControl,
+        owner: &Self::VerifiedOwner,
+        admission: &Self::VerifiedAdmission,
     ) -> core::result::Result<InvocationOutcome<Self::InvocationPermit>, Self::Error>;
+    fn cancel(&mut self, command: &Self::VerifiedControl) -> core::result::Result<(), Self::Error>;
+    fn quarantine(
+        &mut self,
+        correlation: &LeaseCorrelation,
+    ) -> core::result::Result<(), Self::Error>;
+    /// Positive stop/no-effect proof durable; retain N until exact settlement receipt.
+    fn record_stop(
+        &mut self,
+        proof: &Self::VerifiedRelease,
+    ) -> core::result::Result<(), Self::Error>;
+    fn settle(
+        &mut self,
+        proof: &Self::VerifiedRelease,
+        receipt: &Self::VerifiedControl,
+    ) -> core::result::Result<(), Self::Error>;
 }
-
-/// Verify authenticated original process/socket or positive durable recovery/no-enqueue evidence.
-/// Correlation alone does not prove physical execution stopped.
+pub trait InvocationGate {
+    type Permit;
+    type Error;
+    /// Non-reconstructible Node-local permit consumed once under the live gate.
+    fn invoke_once(&mut self, permit: Self::Permit) -> core::result::Result<(), Self::Error>;
+}
 pub trait ReleaseVerifier {
     type Verified;
     type Error;
+    /// Verify actual original identity/cese or irrevocable no-effect barrier,
+    /// scope/signatures/current authority and exact trusted journal evidence.
     fn verify(
         &self,
         hold: &Hold,
         proof: &ReleaseProof,
+        records: &ReleaseRecords<'_>,
+        now_ms: u64,
     ) -> core::result::Result<Self::Verified, Self::Error>;
 }
