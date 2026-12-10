@@ -1,9 +1,9 @@
-//! Fixed-layout canonical binary V1. No dynamic schema or untyped values.
+//! Fixed-layout canonical binary contract. No dynamic schema or untyped values.
 use alloc::{string::String, vec::Vec};
 use sha2::{Digest as _, Sha256};
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
-const HEADER: &[u8; 7] = b"LOXI\0\x01\x01";
+const HEADER: &[u8; 7] = b"LOXI\0\x02\x01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -220,4 +220,48 @@ macro_rules! enumeration {
         }
     };
 }
-pub(crate) use {enumeration, record};
+// Nested fields share the exact read/write validator, without a wire tag.
+macro_rules! nested {
+    ($name:ident, {$($field:ident: $ty:ty),+ $(,)?}, $check:expr) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $name { $(pub $field: $ty),+ }
+        impl Field for $name {
+            fn write(&self, w: &mut Writer) -> Result<()> {
+                $(self.$field.write(w)?;)+
+                ($check)(self)
+            }
+            fn read(r: &mut Reader<'_>) -> Result<Self> {
+                let v = Self { $($field: <$ty>::read(r)?),+ };
+                ($check)(&v)?;
+                Ok(v)
+            }
+        }
+    };
+}
+pub(crate) fn nested_bytes<T: Field>(value: &T) -> Result<Vec<u8>> {
+    let mut w = Writer(Vec::new());
+    value.write(&mut w)?;
+    Ok(w.0)
+}
+pub(crate) fn check(condition: bool) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::Binding)
+    }
+}
+pub(crate) fn positive(value: u64) -> Result<()> {
+    if value > 0 {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
+}
+pub(crate) fn ordered_by<T, K: Ord>(values: &[T], key: impl Fn(&T) -> K) -> Result<()> {
+    if values.windows(2).any(|w| key(&w[0]) >= key(&w[1])) {
+        Err(Error::Order)
+    } else {
+        Ok(())
+    }
+}
+pub(crate) use {enumeration, nested, record};

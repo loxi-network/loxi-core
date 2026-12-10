@@ -1,53 +1,116 @@
-// Independent fixed-layout V1 reference for the shared synthetic fixtures.
-// Node built-ins only. No Rust implementation or WASM output is used here.
+// Independent current fixed-layout reference. Node built-ins only; no Rust or WASM.
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const cat = (...parts) => Buffer.concat(parts);
 const u8 = x => Buffer.from([x]);
-const u16 = x => { const b = Buffer.alloc(2); b.writeUInt16BE(x); return b; };
-const u64 = x => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(x)); return b; };
-const id = n => Buffer.alloc(16, n);
-const d = n => Buffer.alloc(32, n);
-const name = x => { const b = Buffer.from(x, 'utf8'); return cat(u16(b.length), b); };
-const list = (...items) => cat(u16(items.length), ...items);
-const frame = (tag, body) => cat(Buffer.from('4c4f5849000101','hex'), u16(tag), body);
-const hash = (tag, body) => crypto.createHash('sha256').update(frame(tag, body)).digest();
+const u16 = x => { const b=Buffer.alloc(2); b.writeUInt16BE(x); return b; };
+const u32 = x => { const b=Buffer.alloc(4); b.writeUInt32BE(x); return b; };
+const u64 = x => { const b=Buffer.alloc(8); b.writeBigUInt64BE(BigInt(x)); return b; };
+const id = n => Buffer.alloc(16,n);
+const d = n => Buffer.alloc(32,n);
+const name = x => {const b=Buffer.from(x,'utf8'); return cat(u16(b.length),b);};
+const qualified = (domain,n) => cat(name(domain),name(n),u16(1));
+const list = (...items) => cat(u16(items.length),...items);
+const none = u8(0);
+const some = x => cat(u8(1),x);
+const frame = (tag,body) => cat(Buffer.from('4c4f5849000201','hex'),u16(tag),body);
+const sha = bytes => crypto.createHash('sha256').update(bytes).digest();
+const hash = (tag,body) => sha(frame(tag,body));
+const valid = (from=9000,to=30000) => cat(u64(from),u64(to));
+const signature = list(...Array.from({length:64},()=>u8(0)));
+const keyScope = (purpose,audience) => cat(id(1),id(2),u8(2),u8(audience),id(audience===1?21:22),u8(purpose));
 
-function fixture(domain, operation) {
-  const q = x => cat(name(domain), name(x), u16(1));
-  const cap = q(operation);
-  const schema = q('profile');
-  const validity = cat(u64(9000), u64(30000));
-  const profileHash = hash(4,cat(schema,d(11),d(12),list(cap)));
-  const profileRef = cat(schema,profileHash);
-  const quantity = cat(u8(1),u8(1),u64(1000));
-  const bounds = list(quantity);
-  const slice = cat(id(3),id(4),quantity,list(id(5)));
-  const claim = list(slice);
-  const key = cat(name(domain),id(1),u8(2),id(6),id(7));
-  const execution = cat(u8(1),u8(1),u64(5000));
-  const freshness = cat(u64(20000),u64(10000),u64(0));
-  const input = cat(d(14),d(15),q('input'),u64(7));
-  const requirement = cat(cap,profileRef,list(cap),list(d(13)),bounds,list(input),u8(0),validity,execution);
-  const taskHash = hash(16,requirement);
-  const offerHash = hash(20,cat(profileRef,list(cap),bounds,validity,u64(1)));
-  const announcementHash = hash(18,cat(id(8),id(9),id(10),list(cap),list(profileHash),list(),list(slice)));
-  const inventoryHash = hash(39,cat(id(25),id(8),id(3),u64(1),validity,list(slice)));
-  const observationHash = hash(19,cat(id(8),id(9),id(10),id(19),id(21),announcementHash,inventoryHash,
-    u64(30000),u64(9000),u64(9500),u64(9600),u8(2)));
-  const scope = (purpose, audience) => cat(id(1),id(2),u8(2),u8(audience),id(audience === 1 ? 21 : 22),u8(purpose));
-  const context = (purpose,audience) => cat(name(domain),scope(purpose,audience),u64(1),validity);
-  const policyHash = hash(41,cat(name(domain),id(1),u64(1),list(cap),list(schema),list(cap),list(q('input')),
-    list(scope(1,1),scope(2,1),scope(4,1),scope(3,2)),execution,freshness));
-  const grantHash = hash(22,cat(context(1,1),id(11),key,taskHash,d(17)));
-  const admissionHash = hash(23,cat(context(2,1),key,id(11),grantHash,taskHash,profileRef,list(cap),id(8),id(9),id(10),
-    id(19),observationHash,claim,offerHash,policyHash,id(12),u64(18000)));
-  const holdHash = hash(31,cat(key,taskHash,id(12),admissionHash,id(8),id(9),id(10),id(19),id(21),claim,d(18),u64(1),u8(2)));
-  return [profileHash,taskHash,admissionHash,holdHash].map(b=>b.toString('hex'));
+function fixture(domain,operation) {
+  const q = n => qualified(domain,n);
+  const op=q(operation), schema=q('profile'), host=id(3), pool=id(4), worker=id(8), grid=id(21), executor=id(27),
+    epoch=id(9), report=id(10), connection=id(19), nodePolicy=d(33), rev=u64(1), nonce=d(56);
+  const alias = (i,k) => cat(id(i),u8(k),pool,u8(k));
+  const topology=cat(host,rev,list(cat(pool,u8(2),list(u8(1),u8(2)))),list(alias(5,1),alias(6,2),alias(7,1)));
+  const topo=hash(50,topology);
+  const quantity=(k,unit,v)=>cat(u8(k),u8(unit),u64(v));
+  const claim=cat(host,topo,list(cat(pool,list(quantity(1,1,1000),quantity(2,2,4096)))));
+  const axisBudget=(k,v)=>cat(u8(k),u8(1),u8(0),u64(v));
+  const budget=cat(host,topo,list(cat(pool,list(axisBudget(1,4000),axisBudget(2,16384)))));
+  const ledger=cat(host,topo,list());
+  const known=v=>cat(u8(1),u8(0),u64(v),some(d(60)));
+  const unknown=cat(u8(2),u8(1),u64(0),none);
+  const axisEvidence=(k,v)=>cat(u8(k),known(v),unknown,known(v),known(v),known(v));
+  const evidence=list(cat(pool,list(axisEvidence(1,4000),axisEvidence(2,16384))));
+  const axisRemaining=(k,v)=>cat(u8(k),u64(0),u8(1),u8(0),u64(v));
+  const remaining=list(cat(pool,u8(2),u16(0),u8(3),list(axisRemaining(1,4000),axisRemaining(2,16384))));
+  const snapshot=cat(host,worker,grid,rev,epoch,report,connection,rev,rev,topo,rev,nodePolicy,
+    u64(9000),u64(9100),u64(14000),u32(4900),budget,evidence,ledger,hash(53,ledger),list(),remaining);
+  const inventory=cat(id(25),worker,host,rev,valid(),topology);
+  const inputSchema=cat(q('input'),d(13),u64(128)), outputSchema=cat(q('output'),d(14),u64(128));
+  const target=(access,s,def,scope)=>cat(id(22),u8(access),q(s),d(def),d(scope));
+  const readTarget=hash(74,target(1,'input',13,54)), stageTarget=hash(74,target(2,'output',14,55));
+  const permissions=list(cat(u8(5),readTarget,u64(64)),cat(u8(6),stageTarget,u64(64)));
+  const guarantees=list(...Array.from({length:7},(_,i)=>cat(u8(i+1),d(80+i))));
+  const guaranteeEvidence=list(...Array.from({length:7},(_,i)=>cat(u8(i+1),d(80+i),d(61),valid())));
+  const runtime=cat(qualified('runtime','test'),d(40),d(41),name('test'),name('test'),qualified('runtime','abi'),name('test'));
+  const bounds=list(cat(u8(1),u8(1),u64(500),u64(2000)),cat(u8(2),u8(2),u64(1024),u64(8192)));
+  const artifact=(kind,content,bytes,descriptor,identity,provenance)=>cat(u8(kind),d(content),u64(bytes),d(descriptor),q(identity),d(provenance));
+  const manifest=cat(q('module'),op,schema,artifact(1,11,10,12,'artifact',39),name('run'),
+    list(cat(artifact(6,42,4,43,'dependency',44),list())),list(u16(0)),runtime,list(inputSchema),none,outputSchema,bounds,permissions,guarantees,q('verify'),d(45));
+  const manifestDigest=hash(54,manifest);
+  const profile=cat(schema,d(11),d(12),list(op),op,manifestDigest,runtime,bounds,permissions,guarantees);
+  const profileDigest=hash(4,profile), profileRef=cat(schema,profileDigest);
+  const exec=cat(host,executor,rev,runtime,bounds,permissions,guaranteeEvidence,list(u8(1),u8(2)),nodePolicy,valid());
+  const execDigest=hash(55,exec);
+  const provision=cat(host,executor,execDigest,profileRef,manifestDigest,list(cat(d(11),u8(2),d(50),id(15)),cat(d(42),u8(2),d(51),id(16))),valid());
+  const key=cat(name(domain),id(1),u8(2),id(6),id(7));
+  const execution=cat(u8(1),u8(1),u64(2000));
+  const freshness=cat(u64(20000),u64(10000),u64(0));
+  const payload=cat(d(16),d(17),q('input'),d(13),u64(7));
+  const requirement=cat(op,profileRef,list(op),bounds,list(payload),none,valid(),execution);
+  const semantic=hash(16,requirement);
+  const policy=cat(name(domain),id(1),rev,list(op),list(schema),list(profileDigest),list(op),list(q('input'),q('output')),
+    list(keyScope(1,1),keyScope(2,1),keyScope(4,1),keyScope(3,2),keyScope(5,2)),execution,freshness);
+  const policyDigest=hash(41,policy);
+  const authorization=cat(id(24),grid,rev,host,worker,executor,profileRef,op,manifestDigest,execDigest,hash(56,provision),hash(39,inventory),topo,rev,rev,nodePolicy,
+    policyDigest,list(cat(u8(1),pool),cat(u8(2),pool)),bounds,valid());
+  const challenge=cat(grid,rev,host,worker,connection,nonce,rev,valid());
+  const announcement=cat(host,worker,grid,rev,epoch,report,connection,rev,hash(39,inventory),topo,rev,nodePolicy,
+    list(cat(executor,execDigest)),hash(58,snapshot));
+  const nodeReport=cat(hash(59,challenge),host,worker,grid,rev,epoch,report,connection,rev,rev,hash(18,announcement),hash(58,snapshot),u64(9200));
+  const observation=cat(host,worker,grid,rev,epoch,report,connection,rev,rev,hash(60,nodeReport),hash(18,announcement),hash(39,inventory),hash(58,snapshot),
+    u64(30000),u64(14000),u64(9200),u64(9500),u64(9600),u8(2));
+  const placement=cat(grid,rev,host,worker,executor,epoch,report,connection,rev,rev,hash(39,inventory),topo,hash(58,snapshot),rev,rev,nodePolicy,
+    hash(18,announcement),hash(60,nodeReport),hash(19,observation),execDigest,manifestDigest,hash(56,provision),hash(57,authorization),hash(53,ledger),hash(12,claim));
+  const offer=cat(profileRef,op,list(op),bounds,placement,valid(),rev);
+  const context=(purpose,audience,validity=valid())=>cat(name(domain),keyScope(purpose,audience),rev,validity);
+  const grant=cat(context(1,1),id(11),key,semantic,d(18));
+  const admission=cat(context(2,1),key,id(11),hash(22,grant),semantic,profileRef,op,list(op),placement,claim,hash(20,offer),policyDigest,id(12),id(28),rev,u64(13000));
+  const admissionDigest=hash(23,admission);
+  const hold=cat(key,semantic,id(11),profileRef,id(12),id(28),rev,admissionDigest,placement,claim,d(19));
+  const correlation=cat(key,semantic,id(11),profileRef,id(12),id(28),rev,admissionDigest,hash(31,hold),placement,hash(12,claim),d(19));
+  const confirm=cat(correlation,rev,u64(13000));
+  const confirmation=cat(correlation,hash(61,confirm),rev,u64(2),u8(1),u64(10020),d(70),none);
+  const intent=cat(correlation,hash(62,confirmation),u64(2),u64(13000),u64(10030),u64(12030));
+  const start=cat(correlation,hash(62,confirmation),hash(32,intent),u64(13000),u64(12030));
+  const ticket=(purpose,access,target,payload)=>cat(context(purpose,2,valid(10030,12030)),id(20),correlation,hash(62,confirmation),
+    hash(32,intent),u64(12030),u8(access),target,u64(64),payload);
+  const stagePayload=cat(d(71),d(72),q('output'),d(14),u64(8));
+  const recovery=cat(context(4,1,valid(15000,17000)),correlation,none,none,d(19));
+  const signedRecovery=cat(recovery,signature);
+  const fence=cat(correlation,hash(61,confirm),hash(29,signedRecovery));
+  const ctlContext=cat(u8(7),id(24),id(26),u8(2),grid,rev,host,id(21),id(23),d(73),valid(10030,12030));
+  const message=cat(ctlContext,start), messageFrame=frame(70,message);
+  const signing=cat(Buffer.from('LOXI-GRID-CONTROL\0\x02','binary'),u8(7),grid,rev,u32(messageFrame.length),messageFrame);
+  return [frame(50,topology),frame(12,claim),frame(54,manifest),frame(4,profile),frame(16,requirement),frame(58,snapshot),frame(57,authorization),
+    frame(20,offer),frame(23,admission),frame(31,hold),frame(61,confirm),frame(62,confirmation),frame(32,intent),
+    frame(24,ticket(3,1,readTarget,payload)),frame(24,ticket(5,2,stageTarget,stagePayload)),frame(29,signedRecovery),frame(73,fence),
+    messageFrame,signing,frame(71,cat(message,signature))];
 }
-const expected = fs.readFileSync(path.join(__dirname,'v1-sha256.txt'),'utf8').trim().split(/\s+/);
-const actual = [...fixture('ai','chat'),...fixture('compute','sha256')];
-assert.deepEqual(actual, expected, 'V1 semantic digest and binding vectors');
-console.log('Independent Node reference: 8 frozen hashes match');
+const frames=[...fixture('ai','chat'),...fixture('compute','sha256')];
+const bytes=frames.map(b=>b.toString('hex')), hashes=frames.map(b=>sha(b).toString('hex'));
+const bytesPath=path.join(__dirname,'contract-bytes.txt'), hashPath=path.join(__dirname,'v1-sha256.txt');
+if(process.argv.includes('--write-goldens')) {
+  fs.writeFileSync(bytesPath,bytes.join('\n')+'\n');
+  fs.writeFileSync(hashPath,hashes.join('\n')+'\n');
+}
+assert.deepEqual(fs.readFileSync(bytesPath,'utf8').trim().split(/\s+/),bytes,'Current independent exact bytes');
+assert.deepEqual(fs.readFileSync(hashPath,'utf8').trim().split(/\s+/),hashes,'Current independent SHA-256');
+console.log('Independent Node reference: '+frames.length+' exact frames/signing bytes and SHA-256 match');

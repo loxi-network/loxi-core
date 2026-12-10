@@ -1,123 +1,15 @@
-use crate::canon::{enumeration, record, Bounded, Field, Reader, Result, Writer};
+use crate::canon::{
+    check, enumeration, nested, nested_bytes, positive, record, Bounded, Field, Reader, Result,
+    Writer,
+};
 use crate::*;
 
 pub const MAX_PAYLOAD_BYTES: u64 = 1 << 34; // 16 GiB, reference only
-pub const MAX_MEMORY_BYTES: u64 = 1 << 50;
-pub const MAX_CPU_MILLICORES: u32 = 1_024_000;
-pub const MAX_DEVICES: u16 = 256;
 pub const MAX_OWNER_GRANT_TTL_MS: u64 = 60_000;
 pub const MAX_HEARTBEAT_TTL_MS: u64 = 60_000;
 
-enumeration!(ResourceKind { Cpu = 1, Ram = 2, Accelerator = 3, AcceleratorMemory = 4, Storage = 5, Network = 6 });
-enumeration!(Unit { Millicores = 1, Bytes = 2, Devices = 3, BitsPerSecond = 4 });
-impl ResourceKind {
-    fn unit(self) -> Unit {
-        match self {
-            Self::Cpu => Unit::Millicores,
-            Self::Ram | Self::AcceleratorMemory | Self::Storage => Unit::Bytes,
-            Self::Accelerator => Unit::Devices,
-            Self::Network => Unit::BitsPerSecond,
-        }
-    }
-    fn max(self) -> u64 {
-        match self {
-            Self::Cpu => MAX_CPU_MILLICORES.into(),
-            Self::Accelerator => MAX_DEVICES.into(),
-            Self::Network => 1_000_000_000_000_000,
-            _ => MAX_MEMORY_BYTES,
-        }
-    }
-}
-record!(ResourceAmount, 10, { kind: ResourceKind, unit: Unit, amount: u64 }, |v: &ResourceAmount| {
-    if v.kind.unit() != v.unit || v.amount == 0 || v.amount > v.kind.max() { return Err(Error::Invalid); }
-    Ok(())
-});
-
-// Persistent host/resource IDs and exclusive physical atoms assigned by trusted inventory.
-// Worker process epoch is intentionally not part of physical identity.
-record!(ResourceSlice, 11, {
-    host: HostId, resource: ResourceId, quantity: ResourceAmount,
-    atoms: Bounded<ResourceId, 64>
-}, |v: &ResourceSlice| {
-    v.atoms.ordered()?;
-    if v.atoms.0.is_empty() { return Err(Error::Invalid); }
-    Ok(())
-});
-impl ResourceSlice {
-    /// Aliases of the same physical resource must share its ID or at least one atom.
-    pub fn overlaps(&self, other: &Self) -> bool {
-        self.host == other.host
-            && (self.resource == other.resource
-                || self.atoms.0.iter().any(|id| other.atoms.0.contains(id)))
-    }
-}
-record!(ResourceClaim, 12, { slices: Bounded<ResourceSlice, 16> }, |v: &ResourceClaim| {
-    let slices = &v.slices.0;
-    if slices.is_empty() { return Err(Error::Invalid); }
-    for (i, s) in slices.iter().enumerate() {
-        if i > 0 && (slices[i-1].host, slices[i-1].resource) >= (s.host, s.resource) {
-            return Err(Error::Order);
-        }
-        if s.host != slices[0].host || slices[..i].iter().any(|x| x.overlaps(s)) {
-            return Err(Error::Binding);
-        }
-    }
-    Ok(())
-});
-impl ResourceClaim {
-    pub fn overlaps(&self, other: &Self) -> bool {
-        self.slices
-            .0
-            .iter()
-            .any(|s| other.slices.0.iter().any(|o| s.overlaps(o)))
-    }
-}
-// Created from the trusted inventory, not from an announcement.
-record!(ResourceInventory, 39, {
-    issuer: AuthorityId, worker: WorkerId, host: HostId, generation: u64,
-    validity: Validity, slices: Bounded<ResourceSlice, 32>
-}, |v: &ResourceInventory| {
-    if v.generation == 0 || v.slices.0.is_empty() ||
-        v.slices.0.iter().any(|s| s.host != v.host) ||
-        v.slices.0.windows(2).any(|w| w[0].resource >= w[1].resource) {
-        return Err(Error::Binding);
-    }
-    Ok(())
-});
-impl ResourceInventory {
-    pub fn permits(&self, claim: &ResourceClaim) -> Result<bool> {
-        crate::encode(self)?;
-        crate::encode(claim)?;
-        Ok(claim.slices.0.iter().all(|s| self.slices.0.contains(s)))
-    }
-}
-record!(ResourceBounds, 13, { minimum: Bounded<ResourceAmount, 6> }, |v: &ResourceBounds| {
-    if v.minimum.0.windows(2).any(|w| w[0].kind >= w[1].kind) { return Err(Error::Order); }
-    Ok(())
-});
-impl ResourceBounds {
-    /// Structural quantity check, not authorization, inventory validation or reservation.
-    pub fn satisfied_by(&self, claim: &ResourceClaim) -> Result<bool> {
-        crate::encode(self)?;
-        crate::encode(claim)?;
-        for needed in &self.minimum.0 {
-            let mut sum = 0u64;
-            for slice in &claim.slices.0 {
-                if slice.quantity.kind == needed.kind {
-                    sum = sum
-                        .checked_add(slice.quantity.amount)
-                        .ok_or(Error::Overflow)?;
-                }
-            }
-            if sum < needed.amount {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-}
 record!(PayloadRef, 14, {
-    id: Digest, content: Digest, schema: QualifiedId, bytes: u64
+    id: Digest, content: Digest, schema: QualifiedId, schema_digest: Digest, bytes: u64
 }, |v: &PayloadRef| {
     if v.bytes > MAX_PAYLOAD_BYTES { return Err(Error::Limit); }
     Ok(())
@@ -151,14 +43,14 @@ impl ExecutionPolicy {
 }
 record!(Requirement, 16, {
     operation: QualifiedId, profile: ProfileRef,
-    required: Bounded<QualifiedId, 64>, affinities: Bounded<Digest, 64>,
+    required: Bounded<QualifiedId, 64>,
     resources: ResourceBounds, inputs: Bounded<PayloadRef, 32>,
     parameters: Option<PayloadRef>, window: Validity, policy: ExecutionPolicy
 }, |v: &Requirement| {
     v.required.ordered()?;
-    v.affinities.ordered()?;
     if v.profile.schema.domain != v.operation.domain ||
         v.required.0.iter().any(|c| c.domain != v.operation.domain) ||
+        v.inputs.0.iter().chain(v.parameters.iter()).any(|p| p.schema.domain != v.operation.domain) ||
         v.inputs.0.iter().enumerate().any(|(i,p)| v.inputs.0[..i].iter().any(|q| q.id == p.id)) ||
         v.parameters.as_ref().is_some_and(|p| v.inputs.0.iter().any(|q| q.id == p.id)) {
         return Err(Error::Binding);
@@ -169,9 +61,16 @@ record!(Requirement, 16, {
     Ok(())
 });
 impl Requirement {
-    /// Affinity never participates in hard eligibility.
+    /// Pure subset check; malformed arguments never match.
     pub fn capability_match(&self, capabilities: &List<QualifiedId, 64>) -> bool {
-        self.required.0.iter().all(|c| capabilities.0.contains(c))
+        self.validate().is_ok()
+            && nested_bytes(capabilities).is_ok()
+            && capabilities.ordered().is_ok()
+            && capabilities
+                .0
+                .iter()
+                .all(|c| c.domain == self.operation.domain)
+            && self.required.0.iter().all(|c| capabilities.0.contains(c))
     }
 }
 record!(TaskRequest, 17, { key: IdempotencyKey, requirement: Requirement }, |v: &TaskRequest| {
@@ -186,62 +85,8 @@ impl TaskRequest {
         crate::digest(&self.requirement)
     }
 }
-
-record!(WorkerAnnouncement, 18, {
-    worker: WorkerId, epoch: EpochId, report: ReportId,
-    declared_capabilities: Bounded<QualifiedId, 64>,
-    declared_profiles: Bounded<Digest, 64>,
-    declared_affinities: Bounded<Digest, 64>,
-    declared_resources: Bounded<ResourceSlice, 32>,
-}, |v: &WorkerAnnouncement| {
-    v.declared_capabilities.ordered()?;
-    v.declared_profiles.ordered()?;
-    v.declared_affinities.ordered()?;
-    if v.declared_resources.0.windows(2).any(|w| (w[0].host,w[0].resource) >= (w[1].host,w[1].resource)) {
-        return Err(Error::Order);
-    }
-    Ok(())
-});
-enumeration!(Availability { Unknown = 1, Idle = 2, Held = 3, Quarantined = 4, Offline = 5 });
-record!(GridObservation, 19, {
-    worker: WorkerId, epoch: EpochId, report: ReportId, connection: ConnectionId, grid: ServiceId,
-    announcement_digest: Digest, inventory_digest: Digest,
-    authenticated_until_ms: u64, reported_ms: u64, heartbeat_ms: u64,
-    observed_ms: u64, availability: Availability
-}, |v: &GridObservation| {
-    if v.reported_ms > v.heartbeat_ms || v.heartbeat_ms > v.observed_ms ||
-        (v.availability == Availability::Idle && v.authenticated_until_ms <= v.observed_ms) { return Err(Error::Invalid); }
-    Ok(())
-});
-impl GridObservation {
-    pub fn live(&self, now_ms: u64, report_ttl_ms: u64, heartbeat_ttl_ms: u64) -> Result<()> {
-        self.validate()?;
-        if report_ttl_ms == 0
-            || report_ttl_ms > MAX_TTL_MS
-            || heartbeat_ttl_ms == 0
-            || heartbeat_ttl_ms > MAX_HEARTBEAT_TTL_MS
-            || now_ms < self.observed_ms
-            || now_ms >= self.authenticated_until_ms
-            || now_ms - self.reported_ms >= report_ttl_ms
-            || now_ms - self.heartbeat_ms >= heartbeat_ttl_ms
-        {
-            return Err(Error::Invalid);
-        }
-        Ok(())
-    }
-}
-record!(Offer, 20, {
-    profile: ProfileRef, capabilities: Bounded<QualifiedId, 64>,
-    resources: ResourceBounds, validity: Validity, policy_generation: u64
-}, |v: &Offer| {
-    v.capabilities.ordered()?;
-    if v.policy_generation == 0 || v.capabilities.0.iter().any(|c| c.domain != v.profile.schema.domain) {
-        return Err(Error::Binding);
-    }
-    Ok(())
-});
 enumeration!(Audience { Grid = 1, DataPlane = 2, Worker = 3 });
-enumeration!(Purpose { OwnerGrant = 1, Admission = 2, DataAccess = 3, Recovery = 4 });
+enumeration!(Purpose { OwnerGrant = 1, Admission = 2, DataAccess = 3, Recovery = 4, StageWrite = 5 });
 enumeration!(SignatureAlgorithm { Rs256 = 1, Ed25519 = 2 });
 record!(CredentialContext, 21, {
     domain: Name, issuer: AuthorityId, key: KeyId, algorithm: SignatureAlgorithm,
@@ -294,7 +139,7 @@ impl KeyScope {
 // Trusted operator configuration: never accept this object from a task or worker as authority.
 record!(DomainPolicy, 41, {
     domain: Name, authority: AuthorityId, generation: u64,
-    operations: Bounded<QualifiedId, 64>, profile_schemas: Bounded<QualifiedId, 64>,
+    operations: Bounded<QualifiedId, 64>, profile_schemas: Bounded<QualifiedId, 64>, profiles: Bounded<Digest, 64>,
     capabilities: Bounded<QualifiedId, 64>, payload_schemas: Bounded<QualifiedId, 64>,
     keys: Bounded<KeyScope, 32>, execution: ExecutionPolicy, freshness: FreshnessPolicy
 }, |v: &DomainPolicy| {
@@ -302,10 +147,11 @@ record!(DomainPolicy, 41, {
         ids.ordered()?;
         if ids.0.iter().any(|id| id.domain != v.domain) { return Err(Error::Binding); }
     }
+    v.profiles.ordered()?;
     if v.generation == 0 || v.operations.0.is_empty() ||
-        v.profile_schemas.0.is_empty() || v.keys.0.is_empty() ||
+        v.profile_schemas.0.is_empty() || v.profiles.0.is_empty() || v.keys.0.is_empty() ||
         v.keys.0.windows(2).any(|w| w[0].order_key() >= w[1].order_key()) ||
-        v.keys.0.iter().any(|key| matches!(key.purpose, Purpose::OwnerGrant | Purpose::Admission) && key.issuer != v.authority) {
+        v.keys.0.iter().any(|key| matches!(key.purpose, Purpose::OwnerGrant | Purpose::Admission | Purpose::StageWrite) && key.issuer != v.authority) {
         return Err(Error::Binding);
     }
     Ok(())
@@ -322,31 +168,53 @@ impl DomainPolicy {
         }
         Ok(())
     }
-    pub fn permits_task(&self, request: &TaskRequest, profile: &ProfileIdentity) -> Result<()> {
+    pub fn permits_task(
+        &self,
+        request: &TaskRequest,
+        profile: &ProfileIdentity,
+        manifest: &Manifest,
+    ) -> Result<()> {
         self.validate()?;
         request.validate()?;
-        profile.validate()?;
+        profile.bind_manifest(manifest)?;
         let req = &request.requirement;
-        if self.domain != request.key.domain
-            || self.authority != request.key.owner.authority
-            || !self.execution.permits(&req.policy)
-            || !self.operations.0.contains(&req.operation)
-            || !self.profile_schemas.0.contains(&profile.schema)
-            || req.profile != profile.reference()?
-            || !profile
-                .capabilities
-                .0
-                .iter()
-                .all(|c| self.capabilities.0.contains(c))
-            || !req.capability_match(&profile.capabilities)
-            || !req
+        check(
+            self.domain == request.key.domain
+                && self.authority == request.key.owner.authority
+                && self.execution.permits(&req.policy)
+                && self.operations.0.contains(&req.operation)
+                && req.operation == profile.operation
+                && self.profile_schemas.0.contains(&profile.schema)
+                && req.profile == profile.reference()?
+                && self.profiles.0.contains(&req.profile.identity)
+                && profile
+                    .capabilities
+                    .0
+                    .iter()
+                    .all(|c| self.capabilities.0.contains(c))
+                && req.capability_match(&profile.capabilities)
+                && req.resources.within(&profile.bounds)?
+                && self.payload_schemas.0.contains(&manifest.output.schema),
+        )?;
+        for payload in &req.inputs.0 {
+            check(self.payload_schemas.0.contains(&payload.schema))?;
+            let schema = manifest
                 .inputs
                 .0
                 .iter()
-                .chain(req.parameters.iter())
-                .all(|p| self.payload_schemas.0.contains(&p.schema))
-        {
-            return Err(Error::Binding);
+                .find(|s| s.schema == payload.schema)
+                .ok_or(Error::Binding)?;
+            check(schema.permits(payload)?)?;
+        }
+        for schema in &manifest.inputs.0 {
+            check(req.inputs.0.iter().any(|p| p.schema == schema.schema))?;
+        }
+        match (&req.parameters, &manifest.parameters) {
+            (None, None) => {}
+            (Some(p), Some(s)) => {
+                check(self.payload_schemas.0.contains(&p.schema) && s.permits(p)?)?
+            }
+            _ => return Err(Error::Binding),
         }
         Ok(())
     }
@@ -378,232 +246,6 @@ impl OwnerGrant {
         })
     }
 }
-record!(Admission, 23, {
-    context: CredentialContext, key: IdempotencyKey, grant: GrantId,
-    grant_digest: Digest, requirement_digest: Digest,
-    profile: ProfileRef, capabilities: Bounded<QualifiedId, 64>,
-    worker: WorkerId, epoch: EpochId, report: ReportId, connection: ConnectionId, observation_digest: Digest,
-    resources: ResourceClaim, offer_digest: Digest, policy_digest: Digest, lease: LeaseId,
-    dispatch_deadline_ms: u64
-}, |v: &Admission| {
-    v.context.require(&v.key.domain, Audience::Grid, Purpose::Admission)?;
-    v.capabilities.ordered()?;
-    if v.context.issuer != v.key.owner.authority || v.profile.schema.domain != v.key.domain ||
-        v.capabilities.0.iter().any(|c| c.domain != v.key.domain) ||
-        v.dispatch_deadline_ms <= v.context.validity.issued_ms ||
-        v.dispatch_deadline_ms > v.context.validity.expires_ms {
-        return Err(Error::Binding);
-    }
-    Ok(())
-});
-impl Admission {
-    /// Structural correlation only. The verifier must authenticate both signed objects,
-    /// validate registry/authority policy and physical inventory, and perform atomic fencing.
-    pub fn bind(
-        &self,
-        request: &TaskRequest,
-        grant: &OwnerGrant,
-        profile: &ProfileIdentity,
-        announcement: &WorkerAnnouncement,
-        observation: &GridObservation,
-        inventory: &ResourceInventory,
-        offer: &Offer,
-        policy: &DomainPolicy,
-        now_ms: u64,
-    ) -> Result<()> {
-        crate::encode(self)?;
-        crate::encode(grant)?;
-        crate::encode(observation)?;
-        crate::encode(offer)?;
-        policy.permits_task(request, profile)?;
-        policy.permits_credential(&self.context)?;
-        policy.permits_credential(&grant.context)?;
-        let freshness = &policy.freshness;
-        freshness.validate()?;
-        self.context
-            .validity
-            .live(now_ms, freshness.issuance_skew_ms)?;
-        grant
-            .context
-            .validity
-            .live(now_ms, freshness.issuance_skew_ms)?;
-        offer.validity.live(now_ms, freshness.issuance_skew_ms)?;
-        request.requirement.window.live(now_ms, 0)?;
-        observation.live(now_ms, freshness.report_ttl_ms, freshness.heartbeat_ttl_ms)?;
-        inventory.validity.live(now_ms, 0)?;
-        let report_deadline = observation
-            .reported_ms
-            .checked_add(freshness.report_ttl_ms)
-            .ok_or(Error::Overflow)?;
-        let heartbeat_deadline = observation
-            .heartbeat_ms
-            .checked_add(freshness.heartbeat_ttl_ms)
-            .ok_or(Error::Overflow)?;
-        if self.key != request.key
-            || self.key != grant.key
-            || self.context.audience_id != grant.context.audience_id
-            || self.context.audience_id != observation.grid
-            || self.grant != grant.grant
-            || self.grant_digest != crate::digest(grant)?
-            || self.requirement_digest != request.semantic_digest()?
-            || self.requirement_digest != grant.requirement_digest
-            || self.profile != request.requirement.profile
-            || self.profile != profile.reference()?
-            || self.profile != offer.profile
-            || self.capabilities != profile.capabilities
-            || self.capabilities != offer.capabilities
-            || !request.requirement.capability_match(&self.capabilities)
-            || self.worker != observation.worker
-            || self.epoch != observation.epoch
-            || self.report != observation.report
-            || self.connection != observation.connection
-            || self.observation_digest != crate::digest(observation)?
-            || inventory.worker != self.worker
-            || observation.inventory_digest != crate::digest(inventory)?
-            || !inventory.permits(&self.resources)?
-            || self.worker != announcement.worker
-            || self.epoch != announcement.epoch
-            || self.report != announcement.report
-            || observation.announcement_digest != crate::digest(announcement)?
-            || !self
-                .resources
-                .slices
-                .0
-                .iter()
-                .all(|slice| announcement.declared_resources.0.contains(slice))
-            || !announcement
-                .declared_profiles
-                .0
-                .contains(&self.profile.identity)
-            || !self
-                .capabilities
-                .0
-                .iter()
-                .all(|c| announcement.declared_capabilities.0.contains(c))
-            || observation.availability != Availability::Idle
-            || self.offer_digest != crate::digest(offer)?
-            || self.policy_digest != crate::digest(policy)?
-            || self.context.policy_generation != policy.generation
-            || self.context.policy_generation != grant.context.policy_generation
-            || self.context.policy_generation != offer.policy_generation
-            || self.dispatch_deadline_ms > grant.context.validity.expires_ms
-            || self.dispatch_deadline_ms > offer.validity.expires_ms
-            || self.dispatch_deadline_ms > request.requirement.window.expires_ms
-            || self.dispatch_deadline_ms > observation.authenticated_until_ms
-            || self.dispatch_deadline_ms > inventory.validity.expires_ms
-            || self.dispatch_deadline_ms > report_deadline
-            || self.dispatch_deadline_ms > heartbeat_deadline
-            || self.dispatch_deadline_ms <= now_ms
-            || !request
-                .requirement
-                .resources
-                .satisfied_by(&self.resources)?
-            || !offer.resources.satisfied_by(&self.resources)?
-        {
-            return Err(Error::Binding);
-        }
-        Ok(())
-    }
-}
-enumeration!(DataAccess { Read = 1, StageWrite = 2 });
-record!(DataTicket, 24, {
-    context: CredentialContext, ticket: TicketId, key: IdempotencyKey,
-    grant: GrantId, admission_digest: Digest, lease: LeaseId, worker: WorkerId,
-    epoch: EpochId, report: ReportId, connection: ConnectionId, profile: ProfileRef, resources_digest: Digest,
-    fence: u64, access: DataAccess, payload: PayloadRef
-}, |v: &DataTicket| {
-    v.context.require(&v.key.domain, Audience::DataPlane, Purpose::DataAccess)?;
-    if v.profile.schema.domain != v.key.domain || v.fence == 0 { return Err(Error::Binding); }
-    Ok(())
-});
-impl DataTicket {
-    /// Correlation only. StageWrite additionally requires a domain-authorized output descriptor
-    /// and quota; a staged result cannot be published by this ticket.
-    pub fn bind(
-        &self,
-        admission: &Admission,
-        request: &TaskRequest,
-        grant: &OwnerGrant,
-        hold: &Hold,
-        policy: &DomainPolicy,
-        now_ms: u64,
-    ) -> Result<()> {
-        crate::encode(self)?;
-        hold.bind(admission)?;
-        self.context.validity.live(now_ms, 0)?;
-        admission.context.validity.live(now_ms, 0)?;
-        grant.context.validity.live(now_ms, 0)?;
-        request.requirement.window.live(now_ms, 0)?;
-        policy.permits_credential(&self.context)?;
-        policy.permits_credential(&grant.context)?;
-        policy.permits_credential(&admission.context)?;
-        if self.key != admission.key
-            || self.key != request.key
-            || self.key != grant.key
-            || self.grant != grant.grant
-            || admission.grant_digest != crate::digest(grant)?
-            || request.semantic_digest()? != admission.requirement_digest
-            || grant.requirement_digest != admission.requirement_digest
-            || grant.context.audience_id != admission.context.audience_id
-            || request.requirement.profile != admission.profile
-            || self.grant != admission.grant
-            || self.admission_digest != crate::digest(admission)?
-            || self.lease != admission.lease
-            || self.worker != admission.worker
-            || self.epoch != admission.epoch
-            || self.report != admission.report
-            || self.connection != admission.connection
-            || self.profile != admission.profile
-            || self.resources_digest != crate::digest(&hold.resources)?
-            || self.fence != hold.fence
-            || self.context.policy_generation != admission.context.policy_generation
-            || admission.policy_digest != crate::digest(policy)?
-            || !policy.payload_schemas.0.contains(&self.payload.schema)
-            || self.context.validity.expires_ms > admission.context.validity.expires_ms
-            || self.context.validity.expires_ms > grant.context.validity.expires_ms
-            || self.context.validity.expires_ms > request.requirement.window.expires_ms
-            || hold.slot_state != SlotState::Held
-            || (self.access == DataAccess::Read
-                && !request.requirement.inputs.0.contains(&self.payload)
-                && request.requirement.parameters.as_ref() != Some(&self.payload))
-        {
-            return Err(Error::Binding);
-        }
-        Ok(())
-    }
-}
-record!(RecoveryBinding, 25, {
-    context: CredentialContext, key: IdempotencyKey, lease: LeaseId, worker: WorkerId,
-    epoch: EpochId, report: ReportId, connection: ConnectionId, admission_digest: Digest, resources_digest: Digest,
-    fence: u64, proof_digest: Digest
-}, |v: &RecoveryBinding| {
-    v.context.require(&v.key.domain, Audience::Grid, Purpose::Recovery)?;
-    if v.fence == 0 { return Err(Error::Invalid); }
-    Ok(())
-});
-impl RecoveryBinding {
-    pub fn bind(&self, hold: &Hold, policy: &DomainPolicy, now_ms: u64) -> Result<()> {
-        crate::encode(self)?;
-        crate::encode(hold)?;
-        self.context.validity.live(now_ms, 0)?;
-        policy.permits_credential(&self.context)?;
-        if self.key != hold.key
-            || self.context.audience_id != hold.grid
-            || self.lease != hold.lease
-            || self.worker != hold.worker
-            || self.epoch != hold.epoch
-            || self.report != hold.report
-            || self.connection != hold.connection
-            || self.admission_digest != hold.admission_digest
-            || self.resources_digest != crate::digest(&hold.resources)?
-            || self.fence != hold.fence
-            || self.proof_digest != hold.recovery_commitment
-        {
-            return Err(Error::Binding);
-        }
-        Ok(())
-    }
-}
 /// Detached signature; algorithm and signer context are part of the signed body.
 /// No cryptography implementation, key discovery or trust decisions in Core.
 #[derive(Clone, PartialEq, Eq)]
@@ -629,7 +271,7 @@ impl core::fmt::Debug for Signature {
     }
 }
 impl Signature {
-    fn shape(&self, algorithm: SignatureAlgorithm) -> Result<()> {
+    pub(crate) fn shape(&self, algorithm: SignatureAlgorithm) -> Result<()> {
         let len = self.0 .0.len();
         match algorithm {
             SignatureAlgorithm::Ed25519 if len == 64 => Ok(()),
@@ -703,13 +345,535 @@ pub trait AuthorizationVerifier {
     ) -> core::result::Result<Self::VerifiedRecovery, Self::Failure>;
 }
 
-/// Registry boundary. Implementations must source policy/inventory from operator
-/// configuration and observation from the authenticated Grid session, never
-/// from a worker/request. A declared profile or hardware report is not proof.
+nested!(Placement,{grid:ServiceId,authority_epoch:u64,host:HostId,worker:WorkerId,executor:ExecutorId,epoch:EpochId,report:ReportId,connection:ConnectionId,
+    seq:u64,registry_rev:u64,inventory_digest:Digest,topology_digest:Digest,snapshot_digest:Digest,expected_custody_rev:u64,node_policy_rev:u64,
+    node_policy_digest:Digest,announcement_digest:Digest,node_report_digest:Digest,observation_digest:Digest,descriptor_digest:Digest,manifest_digest:Digest,
+    provision_digest:Digest,authorization_digest:Digest,grid_ledger_digest:Digest,claim_digest:Digest},|v:&Placement|{
+    for x in [v.authority_epoch,v.seq,v.registry_rev,v.expected_custody_rev,v.node_policy_rev]{positive(x)?} Ok(())
+});
+record!(Offer,20,{profile:ProfileRef,operation:QualifiedId,capabilities:List<QualifiedId,64>,resources:ResourceBounds,placement:Placement,validity:Validity,policy_generation:u64},|v:&Offer|{
+    v.capabilities.ordered()?;positive(v.policy_generation)?;
+    check(v.operation.domain==v.profile.schema.domain && v.capabilities.0.iter().all(|c|c.domain==v.operation.domain) && !v.resources.axes.0.is_empty())
+});
+record!(Admission,23,{context:CredentialContext,key:IdempotencyKey,grant:GrantId,grant_digest:Digest,requirement_digest:Digest,profile:ProfileRef,operation:QualifiedId,
+    capabilities:List<QualifiedId,64>,placement:Placement,resources:ResourceClaim,offer_digest:Digest,policy_digest:Digest,lease:LeaseId,invocation:InvocationId,
+    fence:u64,dispatch_deadline_ms:u64},|v:&Admission|{
+    v.context.require(&v.key.domain,Audience::Grid,Purpose::Admission)?;v.capabilities.ordered()?;positive(v.fence)?;
+    check(v.context.issuer==v.key.owner.authority && v.profile.schema.domain==v.key.domain && v.operation.domain==v.key.domain
+        && v.capabilities.0.iter().all(|c|c.domain==v.key.domain) && v.context.audience_id==v.placement.grid
+        && v.dispatch_deadline_ms>v.context.validity.issued_ms && v.dispatch_deadline_ms<=v.context.validity.expires_ms
+        && v.resources.host==v.placement.host && v.resources.topology_digest==v.placement.topology_digest && digest(&v.resources)?==v.placement.claim_digest)
+});
+
+/// Pure binding inputs; actual sources must be authenticated and checked at the serialized
+/// gate. grid_charges is the original pre-admission G, not a remote journal read.
+pub struct BindingInputs<'a> {
+    pub request: &'a TaskRequest,
+    pub grant: &'a OwnerGrant,
+    pub profile: &'a ProfileIdentity,
+    pub manifest: &'a Manifest,
+    pub inventory: &'a ResourceInventory,
+    pub challenge: &'a RegistrationChallenge,
+    pub report: &'a NodeReport,
+    pub announcement: &'a WorkerAnnouncement,
+    pub snapshot: &'a NodeSnapshot,
+    pub observation: &'a GridObservation,
+    pub executor: &'a ExecutorDescriptor,
+    pub provision: &'a ProvisionPlan,
+    pub authorization: &'a ExecutionAuthorization,
+    pub offer: &'a Offer,
+    pub policy: &'a DomainPolicy,
+    pub grid_charges: &'a ResourceLedgerView,
+    pub owner_session: Digest,
+    pub owner_expires_ms: u64,
+    pub revocation_freshness: RevocationFreshness,
+    pub confirmed_through_ms: Option<u64>,
+}
+impl BindingInputs<'_> {
+    fn validate_shapes(&self) -> Result<()> {
+        self.request.validate()?;
+        self.grant.validate()?;
+        self.profile.validate()?;
+        self.manifest.validate()?;
+        self.inventory.validate()?;
+        self.challenge.validate()?;
+        self.report.validate()?;
+        self.announcement.validate()?;
+        self.snapshot.validate()?;
+        self.observation.validate()?;
+        self.executor.validate()?;
+        self.provision.validate()?;
+        self.authorization.validate()?;
+        self.offer.validate()?;
+        self.policy.validate()?;
+        self.grid_charges.validate()
+    }
+}
+/// Selection is also checked by data binding without re-admitting against a new ledger.
+struct Selection<'a> {
+    request: &'a TaskRequest,
+    grant: &'a OwnerGrant,
+    profile: &'a ProfileIdentity,
+    manifest: &'a Manifest,
+    executor: &'a ExecutorDescriptor,
+    provision: &'a ProvisionPlan,
+    authorization: &'a ExecutionAuthorization,
+    offer: &'a Offer,
+    policy: &'a DomainPolicy,
+    owner_session: Digest,
+}
+impl Admission {
+    fn bind_selection(&self, s: &Selection<'_>) -> Result<()> {
+        self.validate()?;
+        s.grant.validate()?;
+        s.offer.validate()?;
+        s.executor.validate()?;
+        s.provision.validate()?;
+        s.authorization.validate()?;
+        s.policy.permits_task(s.request, s.profile, s.manifest)?;
+        s.policy.permits_credential(&self.context)?;
+        s.policy.permits_credential(&s.grant.context)?;
+        let req = &s.request.requirement;
+        let p = &self.placement;
+        let a = s.authorization;
+        let profile_ref = s.profile.reference()?;
+        check(
+            self.key == s.request.key
+                && self.key == s.grant.key
+                && self.grant == s.grant.grant
+                && self.grant_digest == digest(s.grant)?
+                && self.requirement_digest == s.request.semantic_digest()?
+                && self.requirement_digest == s.grant.requirement_digest
+                && self.context.issuer == s.grant.context.issuer
+                && self.context.issuer == s.policy.authority
+                && self.context.audience_id == s.grant.context.audience_id
+                && s.grant.session == s.owner_session
+                && self.profile == req.profile
+                && self.profile == profile_ref
+                && self.profile == s.offer.profile
+                && self.profile == a.profile
+                && self.profile == s.provision.profile
+                && self.operation == req.operation
+                && self.operation == s.profile.operation
+                && self.operation == s.manifest.operation
+                && self.operation == a.operation
+                && self.operation == s.offer.operation
+                && self.capabilities == s.profile.capabilities
+                && self.capabilities == s.offer.capabilities
+                && self.policy_digest == digest(s.policy)?
+                && self.policy_digest == a.domain_policy_digest
+                && s.offer.policy_generation == self.context.policy_generation
+                && s.offer.placement == *p
+                && self.offer_digest == digest(s.offer)?,
+        )?;
+        check(
+            p.manifest_digest == digest(s.manifest)?
+                && p.manifest_digest == s.profile.manifest_digest
+                && p.manifest_digest == a.manifest_digest
+                && p.descriptor_digest == digest(s.executor)?
+                && p.provision_digest == digest(s.provision)?
+                && p.authorization_digest == digest(a)?
+                && p.host == s.executor.host
+                && p.executor == s.executor.executor
+                && p.node_policy_digest == s.executor.policy_digest
+                && p.host == a.host
+                && p.worker == a.worker
+                && p.grid == a.grid
+                && p.authority_epoch == a.authority_epoch
+                && p.executor == a.executor
+                && p.descriptor_digest == a.descriptor_digest
+                && p.provision_digest == a.provision_digest
+                && p.inventory_digest == a.inventory_digest
+                && p.topology_digest == a.topology_digest
+                && p.registry_rev == a.registry_rev
+                && p.node_policy_rev == a.node_policy_rev
+                && p.node_policy_digest == a.node_policy_digest,
+        )?;
+        s.provision.bind(s.manifest, s.profile, s.executor)?;
+        a.binds_claim(&self.resources)?;
+        s.executor.bind_profile_shape(s.profile)?;
+        check(
+            self.dispatch_deadline_ms
+                <= [
+                    s.grant.context.validity.expires_ms,
+                    req.window.expires_ms,
+                    s.offer.validity.expires_ms,
+                    s.executor.validity.expires_ms,
+                    s.provision.validity.expires_ms,
+                    a.validity.expires_ms,
+                ]
+                .into_iter()
+                .min()
+                .ok_or(Error::Binding)?,
+        )?;
+        check(
+            s.offer.resources.within(&req.resources)?
+                && a.bounds.within(&s.profile.bounds)?
+                && req.resources.satisfied_by(&self.resources)?
+                && s.profile.bounds.satisfied_by(&self.resources)?
+                && s.offer.resources.satisfied_by(&self.resources)?
+                && a.bounds.satisfied_by(&self.resources)?
+                && self.resources.amounts().all(|x| {
+                    s.executor
+                        .limits
+                        .axes
+                        .0
+                        .iter()
+                        .any(|b| b.kind == x.kind && x.amount >= b.min && x.amount <= b.max)
+                }),
+        )
+    }
+    /// Structural correlation and arithmetic only, never an authority/permit.
+    pub fn bind(&self, b: &BindingInputs<'_>, now: u64) -> Result<()> {
+        self.validate()?;
+        b.validate_shapes()?;
+        let s = Selection {
+            request: b.request,
+            grant: b.grant,
+            profile: b.profile,
+            manifest: b.manifest,
+            executor: b.executor,
+            provision: b.provision,
+            authorization: b.authorization,
+            offer: b.offer,
+            policy: b.policy,
+            owner_session: b.owner_session,
+        };
+        self.bind_selection(&s)?;
+        b.observation.bind(
+            b.report,
+            b.challenge,
+            b.announcement,
+            b.inventory,
+            b.snapshot,
+        )?;
+        b.grid_charges.bind(&b.inventory.topology)?;
+        let p = &self.placement;
+        let o = b.observation;
+        let n = b.snapshot;
+        let e = b.executor;
+        check(
+            p.host == o.host
+                && p.worker == o.worker
+                && p.grid == o.grid
+                && p.authority_epoch == o.authority_epoch
+                && p.epoch == o.epoch
+                && p.report == o.report
+                && p.connection == o.connection
+                && p.seq == o.seq
+                && p.registry_rev == o.registry_rev
+                && p.inventory_digest == digest(b.inventory)?
+                && p.topology_digest == digest(&b.inventory.topology)?
+                && p.snapshot_digest == digest(n)?
+                && p.expected_custody_rev == n.custody_rev
+                && p.node_policy_rev == n.node_policy_rev
+                && p.node_policy_digest == n.node_policy_digest
+                && p.announcement_digest == digest(b.announcement)?
+                && p.node_report_digest == digest(b.report)?
+                && p.observation_digest == digest(o)?
+                && b.announcement.executors.0.iter().any(|x| {
+                    x.executor == e.executor && x.descriptor_digest == p.descriptor_digest
+                })
+                && p.grid_ledger_digest == digest(b.grid_charges)?,
+        )?;
+        b.inventory.bind_claim(&self.resources)?;
+        let d = self.dispatch_deadline_ms;
+        let f = &b.policy.freshness;
+        for v in [
+            &self.context.validity,
+            &b.grant.context.validity,
+            &b.offer.validity,
+        ] {
+            v.live(now, f.issuance_skew_ms)?
+        }
+        for v in [
+            &b.request.requirement.window,
+            &b.inventory.validity,
+            &e.validity,
+            &b.provision.validity,
+            &b.authorization.validity,
+        ] {
+            v.live(now, 0)?
+        }
+        n.live(now)?;
+        o.live(now, f.report_ttl_ms, f.heartbeat_ttl_ms)?;
+        e.bind_profile(b.profile, now, d)?;
+        let rev = b
+            .revocation_freshness
+            .deadline(b.confirmed_through_ms.ok_or(Error::Binding)?, now)?;
+        let rd = o
+            .reported_ms
+            .checked_add(f.report_ttl_ms)
+            .ok_or(Error::Overflow)?;
+        let hd = o
+            .heartbeat_ms
+            .checked_add(f.heartbeat_ttl_ms)
+            .ok_or(Error::Overflow)?;
+        check(
+            d > now
+                && d <= [
+                    self.context.validity.expires_ms,
+                    b.grant.context.validity.expires_ms,
+                    b.offer.validity.expires_ms,
+                    b.request.requirement.window.expires_ms,
+                    b.inventory.validity.expires_ms,
+                    e.validity.expires_ms,
+                    b.provision.validity.expires_ms,
+                    b.authorization.validity.expires_ms,
+                    n.expires_ms,
+                    o.authenticated_until_ms,
+                    o.revocation_until_ms,
+                    rd,
+                    hd,
+                    b.owner_expires_ms,
+                    rev,
+                ]
+                .into_iter()
+                .min()
+                .ok_or(Error::Binding)?
+                && o.eligibility == Eligibility::Eligible,
+        )?;
+        for ledger in [b.grid_charges, &n.charges] {
+            check(ledger.charges.0.iter().all(|r| {
+                r.grid == p.grid
+                    && r.authority_epoch == p.authority_epoch
+                    && r.lease != self.lease
+                    && r.invocation != self.invocation
+                    && r.fence != self.fence
+            }))?;
+        }
+        check(
+            n.states
+                .0
+                .iter()
+                .all(|s| !matches!(s.state, ChargeState::Unknown | ChargeState::Quarantined)),
+        )?;
+        let union = merge_charges(b.grid_charges, &n.charges)?;
+        check(
+            can_charge(&b.inventory.topology, &n.budget, &union, &self.resources)?
+                == ChargeDecision::Fits,
+        )
+    }
+}
+enumeration!(DataAccess { Read=1, StageWrite=2 });
+record!(DataTarget,74,{service:ServiceId,access:DataAccess,schema:QualifiedId,schema_digest:Digest,scope_descriptor:Digest},|_:&DataTarget|Ok(()));
+record!(DataTicket,24,{context:CredentialContext,ticket:TicketId,correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Digest,
+    runtime_deadline_ms:u64,access:DataAccess,target:Digest,limit_bytes:u64,payload:PayloadRef},|v:&DataTicket|{
+    let purpose=match v.access{DataAccess::Read=>Purpose::DataAccess,DataAccess::StageWrite=>Purpose::StageWrite};
+    v.context.require(&v.correlation.key.domain,Audience::DataPlane,purpose)?;
+    positive(v.runtime_deadline_ms)?;
+    check(v.payload.schema.domain==v.correlation.key.domain && v.limit_bytes>0 && v.limit_bytes<=MAX_PAYLOAD_BYTES
+        && v.payload.bytes<=v.limit_bytes && v.context.validity.expires_ms<=v.runtime_deadline_ms
+        && (v.access!=DataAccess::StageWrite || v.context.issuer==v.correlation.key.owner.authority))
+});
+pub struct DataTicketInputs<'a> {
+    pub admission: &'a Admission,
+    pub request: &'a TaskRequest,
+    pub grant: &'a OwnerGrant,
+    pub profile: &'a ProfileIdentity,
+    pub manifest: &'a Manifest,
+    pub hold: &'a Hold,
+    pub confirm_request: &'a ConfirmRequest,
+    pub confirmation: &'a NodeConfirmation,
+    pub intent: &'a DispatchIntent,
+    pub policy: &'a DomainPolicy,
+    pub expected_data_service: ServiceId,
+    pub target_descriptor: &'a DataTarget,
+    pub executor: &'a ExecutorDescriptor,
+    pub authorization: &'a ExecutionAuthorization,
+    pub provision: &'a ProvisionPlan,
+    pub offer: &'a Offer,
+    pub owner_session: Digest,
+    pub owner_expires_ms: u64,
+    pub revocation_freshness: RevocationFreshness,
+    pub confirmed_through_ms: Option<u64>,
+}
+impl DataTicket {
+    /// No access grant from structural Ok: trusted data plane verifies object scope,
+    /// live held/running journal, signature, consent and cumulative per-scope quota.
+    pub fn bind(&self, b: &DataTicketInputs<'_>, now: u64) -> Result<()> {
+        self.validate()?;
+        b.target_descriptor.validate()?;
+        b.admission.bind_selection(&Selection {
+            request: b.request,
+            grant: b.grant,
+            profile: b.profile,
+            manifest: b.manifest,
+            executor: b.executor,
+            provision: b.provision,
+            authorization: b.authorization,
+            offer: b.offer,
+            policy: b.policy,
+            owner_session: b.owner_session,
+        })?;
+        b.intent.bind(
+            b.hold,
+            b.admission,
+            b.request,
+            b.confirm_request,
+            b.confirmation,
+        )?;
+        b.intent.live(now)?;
+        b.policy.permits_credential(&self.context)?;
+        for v in [
+            &self.context.validity,
+            &b.admission.context.validity,
+            &b.grant.context.validity,
+            &b.request.requirement.window,
+            &b.offer.validity,
+            &b.authorization.validity,
+            &b.provision.validity,
+        ] {
+            v.live(now, 0)?
+        }
+        b.executor
+            .bind_profile(b.profile, now, b.admission.dispatch_deadline_ms)?;
+        let d = b.intent.runtime_deadline_ms;
+        let rev = b
+            .revocation_freshness
+            .deadline(b.confirmed_through_ms.ok_or(Error::Binding)?, now)?;
+        check(
+            self.correlation == LeaseCorrelation::from_hold(b.hold)?
+                && self.confirmation_digest == digest(b.confirmation)?
+                && self.intent_digest == digest(b.intent)?
+                && self.runtime_deadline_ms == d
+                && d > now
+                && now < b.admission.dispatch_deadline_ms
+                && self.context.validity.issued_ms >= b.intent.intent_ms
+                && self.context.validity.expires_ms
+                    <= [
+                        d,
+                        b.admission.context.validity.expires_ms,
+                        b.grant.context.validity.expires_ms,
+                        b.request.requirement.window.expires_ms,
+                        b.owner_expires_ms,
+                        rev,
+                    ]
+                    .into_iter()
+                    .min()
+                    .ok_or(Error::Binding)?
+                && self.target == digest(b.target_descriptor)?
+                && self.context.audience_id == b.expected_data_service
+                && b.target_descriptor.service == b.expected_data_service
+                && self.access == b.target_descriptor.access
+                && self.payload.schema == b.target_descriptor.schema
+                && self.payload.schema_digest == b.target_descriptor.schema_digest
+                && b.policy.payload_schemas.0.contains(&self.payload.schema),
+        )?;
+        let kind = match self.access {
+            DataAccess::Read => PermissionKind::DataRead,
+            DataAccess::StageWrite => PermissionKind::DataStage,
+        };
+        let p = b
+            .manifest
+            .permissions
+            .0
+            .iter()
+            .find(|p| p.kind == kind && p.target == self.target)
+            .ok_or(Error::Binding)?;
+        check(
+            p.limit == self.limit_bytes
+                && b.profile.permissions.0.contains(p)
+                && b.executor
+                    .permissions
+                    .0
+                    .iter()
+                    .any(|e| e.kind == kind && e.target == self.target && e.limit >= p.limit),
+        )?;
+        match self.access {
+            DataAccess::Read => {
+                check(
+                    b.request.requirement.inputs.0.contains(&self.payload)
+                        || b.request.requirement.parameters.as_ref() == Some(&self.payload),
+                )?;
+                let schema = b
+                    .manifest
+                    .inputs
+                    .0
+                    .iter()
+                    .chain(b.manifest.parameters.iter())
+                    .find(|s| {
+                        s.schema == self.payload.schema
+                            && s.definition == self.payload.schema_digest
+                    })
+                    .ok_or(Error::Binding)?;
+                check(schema.permits(&self.payload)?)
+            }
+            DataAccess::StageWrite => check(
+                self.context.issuer == b.policy.authority
+                    && b.manifest.output.permits(&self.payload)?,
+            ),
+        }
+    }
+}
+record!(RecoveryBinding,25,{context:CredentialContext,correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,intent_digest:Option<Digest>,proof_digest:Digest},|v:&RecoveryBinding|{
+    v.context.require(&v.correlation.key.domain,Audience::Grid,Purpose::Recovery)?;
+    check(v.context.audience_id==v.correlation.placement.grid && (v.intent_digest.is_none()||v.confirmation_digest.is_some()))
+});
+impl RecoveryBinding {
+    pub fn bind(
+        &self,
+        hold: &Hold,
+        confirmation: Option<&NodeConfirmation>,
+        intent: Option<&DispatchIntent>,
+        policy: &DomainPolicy,
+        now: u64,
+    ) -> Result<()> {
+        self.validate()?;
+        hold.validate()?;
+        self.context.validity.live(now, 0)?;
+        policy.permits_credential(&self.context)?;
+        let corr = LeaseCorrelation::from_hold(hold)?;
+        if let Some(c) = confirmation {
+            c.validate()?;
+            check(c.correlation == corr && c.outcome == ConfirmationOutcomeKind::Confirmed)?
+        }
+        if let Some(i) = intent {
+            i.validate()?;
+            check(
+                i.correlation == corr
+                    && Some(i.confirmation_digest) == confirmation.map(digest).transpose()?,
+            )?
+        }
+        check(
+            self.correlation == corr
+                && self.confirmation_digest == confirmation.map(digest).transpose()?
+                && self.intent_digest == intent.map(digest).transpose()?
+                && self.proof_digest == hold.recovery_commitment,
+        )
+    }
+}
+/// Evidence must contain the exact signed messages corresponding to BindingInputs.
+pub struct PlacementEvidence<'a> {
+    pub challenge: &'a SignedControl,
+    pub report: &'a SignedControl,
+    pub authorization: &'a SignedControl,
+    pub observation: &'a SignedControl,
+}
+impl PlacementEvidence<'_> {
+    pub fn bind(&self, b: &BindingInputs<'_>) -> Result<()> {
+        self.challenge.validate()?;
+        self.report.validate()?;
+        self.authorization.validate()?;
+        self.observation.validate()?;
+        check(
+            matches!(&self.challenge.message.body,ControlBody::RegistrationChallenge(x) if x==b.challenge)
+                && matches!(&self.report.message.body,ControlBody::NodeReport(x) if x==b.report)
+                && matches!(&self.authorization.message.body,ControlBody::ExecutionAuthorization(x) if x==b.authorization)
+                && matches!(&self.observation.message.body,ControlBody::GridObservation(x) if x==b.observation),
+        )?;
+        // The original report was signed within the challenge, not renewed by a
+        // later verification. Its historical challenge need not still be live.
+        b.challenge
+            .validity
+            .live(self.report.message.context.validity.issued_ms, 0)
+    }
+}
+/// Trusted policy, inventory, exact registry evidence and real Grid G gate.
 pub trait RegistryVerifier {
     type TrustedPolicy;
     type TrustedInventory;
-    type AuthenticatedObservation;
+    type AuthenticatedPlacement;
     type Failure;
     fn policy(
         &self,
@@ -720,11 +884,12 @@ pub trait RegistryVerifier {
         inventory: &ResourceInventory,
         now_ms: u64,
     ) -> core::result::Result<Self::TrustedInventory, Self::Failure>;
-    fn observation(
+    fn placement(
         &self,
-        announcement: &WorkerAnnouncement,
-        observation: &GridObservation,
-        inventory: &Self::TrustedInventory,
+        inputs: &BindingInputs<'_>,
+        trusted_policy: &Self::TrustedPolicy,
+        trusted_inventory: &Self::TrustedInventory,
+        evidence: &PlacementEvidence<'_>,
         now_ms: u64,
-    ) -> core::result::Result<Self::AuthenticatedObservation, Self::Failure>;
+    ) -> core::result::Result<Self::AuthenticatedPlacement, Self::Failure>;
 }

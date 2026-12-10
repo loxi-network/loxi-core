@@ -1,4 +1,4 @@
-use crate::canon::{enumeration, record, Bounded, Field, Reader, Result, Text, Writer};
+use crate::canon::{enumeration, record, Field, Reader, Result, Text, Writer};
 use crate::Error;
 
 pub use crate::canon::{Bounded as List, Text as Utf8};
@@ -105,7 +105,10 @@ opaque!(
     TicketId,
     ReceiptId,
     ConnectionId,
-    ServiceId
+    ServiceId,
+    PoolId,
+    ExecutorId,
+    InvocationId
 );
 enumeration!(OwnerKind { Service = 1, Client = 2 });
 record!(Owner, 1, { authority: AuthorityId, kind: OwnerKind, subject: OwnerId }, |_: &Owner| Ok(()));
@@ -116,7 +119,7 @@ pub const MAX_TTL_MS: u64 = 300_000;
 pub const MAX_SKEW_MS: u64 = 5_000;
 record!(Validity, 3, { issued_ms: u64, expires_ms: u64 }, |v: &Validity| {
     let ttl = v.expires_ms.checked_sub(v.issued_ms).ok_or(Error::Invalid)?;
-    if ttl == 0 || ttl > MAX_TTL_MS { return Err(Error::Invalid); }
+    if v.issued_ms == 0 || ttl == 0 || ttl > MAX_TTL_MS { return Err(Error::Invalid); }
     Ok(())
 });
 impl Validity {
@@ -132,22 +135,4 @@ impl Validity {
         Ok(())
     }
 }
-record!(ProfileIdentity, 4, {
-    schema: QualifiedId, artifact: Digest, descriptor: Digest,
-    capabilities: Bounded<QualifiedId, 64>
-}, |v: &ProfileIdentity| {
-    v.capabilities.ordered()?;
-    if v.capabilities.0.is_empty() || v.capabilities.0.iter().any(|c| c.domain != v.schema.domain) {
-        return Err(Error::Binding);
-    }
-    Ok(())
-});
 record!(ProfileRef, 5, { schema: QualifiedId, identity: Digest }, |_: &ProfileRef| Ok(()));
-impl ProfileIdentity {
-    pub fn reference(&self) -> Result<ProfileRef> {
-        Ok(ProfileRef {
-            schema: self.schema.clone(),
-            identity: crate::digest(self)?,
-        })
-    }
-}
