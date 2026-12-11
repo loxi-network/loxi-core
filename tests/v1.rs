@@ -26,8 +26,8 @@ fn two_domains_and_independent_exact_canon() {
             .split_whitespace()
             .collect::<Vec<_>>()
     );
-    assert_ne!(hashes[3], hashes[23]);
-    assert_ne!(hashes[4], hashes[24]);
+    assert_ne!(hashes[3], hashes[37]);
+    assert_ne!(hashes[4], hashes[38]);
 }
 #[test]
 fn framing_closed_bounded_and_exact() {
@@ -525,7 +525,7 @@ fn revocation_checked_exact_example_and_observation_cap() {
         v.issued_ms = v.issued_ms.saturating_sub(9000).max(1);
         v.expires_ms -= 9000;
     }
-    shift(&mut f.task.requirement.window);
+    shift(&mut f.task.requirement.start_window);
     shift(&mut f.inventory.validity);
     shift(&mut f.challenge.validity);
     shift(&mut f.executor.validity);
@@ -812,7 +812,7 @@ fn signature_shape_and_control_roles_do_not_authenticate() {
     let signed = f.control(ControlBody::StartCommand(start), 73, INTENT_MS, D);
     roundtrip(&signed);
     let bytes = control_signing_bytes(&signed.message).unwrap();
-    assert_eq!(&bytes[..19], b"LOXI-GRID-CONTROL\0\x02");
+    assert_eq!(&bytes[..19], b"LOXI-GRID-CONTROL\0\x03");
     assert_ne!(bytes, encode(&signed.message).unwrap());
     assert_ne!(&bytes[..7], &encode(&f.admission).unwrap()[..7]);
     let mut wrong = signed.clone();
@@ -822,7 +822,7 @@ fn signature_shape_and_control_roles_do_not_authenticate() {
     wrong.message.context.host = HostId([99; 16]);
     fail(encode(&wrong));
     let mut wrong = signed.clone();
-    wrong.message.context.validity.expires_ms = D + 1;
+    wrong.message.context.validity.expires_ms = DD + 1;
     fail(encode(&wrong));
     let c = &signed.message.context;
     let scope = ControlScope {
@@ -860,17 +860,20 @@ fn intent_deadline_original_binding_and_no_new_permission_from_confirmation() {
     let c = f.confirmed();
     let i = f.intent(&c);
     let s = f.start(&i);
-    assert_eq!(i.runtime_deadline_ms, D);
-    assert_eq!(runtime_deadline(&f.task, &f.admission, INTENT_MS), Ok(D));
+    assert_eq!(i.max_execution_ms, Some(2000));
+    assert_eq!(
+        execution_deadline(BARRIER_MS, i.max_execution_ms),
+        Ok(Some(D))
+    );
     assert_eq!(i.bind(&f.hold, &f.admission, &f.task, &r, &c), Ok(()));
     assert_eq!(s.bind(&f.hold, &f.admission, &f.task, &r, &c, &i), Ok(()));
-    fail(i.live(INTENT_MS - 1));
-    fail(i.live(D));
-    fail(s.live(D));
+    fail(i.live_start(INTENT_MS - 1));
+    fail(i.live_start(DD));
+    fail(s.live_start(DD));
     for mutate in [
-        |i: &mut DispatchIntent| i.runtime_deadline_ms += 1,
-        |i: &mut DispatchIntent| i.runtime_deadline_ms -= 1,
-        |i: &mut DispatchIntent| i.intent_ms += 1,
+        |i: &mut DispatchIntent| i.max_execution_ms = Some(2001),
+        |i: &mut DispatchIntent| i.max_execution_ms = None,
+        |i: &mut DispatchIntent| i.intent_ms = DD,
         |i: &mut DispatchIntent| i.confirmed_custody_rev += 1,
         |i: &mut DispatchIntent| i.correlation.fence += 1,
         |i: &mut DispatchIntent| i.confirmation_digest = d(99),
@@ -880,7 +883,7 @@ fn intent_deadline_original_binding_and_no_new_permission_from_confirmation() {
         fail(x.bind(&f.hold, &f.admission, &f.task, &r, &c));
     }
     let mut wrong = s.clone();
-    wrong.runtime_deadline_ms += 1;
+    wrong.max_execution_ms = Some(2001);
     fail(wrong.bind(&f.hold, &f.admission, &f.task, &r, &c, &i));
     let mut rejected = c.clone();
     rejected.outcome = ConfirmationOutcomeKind::NeverConfirmed;
@@ -903,7 +906,8 @@ fn ticket_scope_limit_grant_profile_and_deadline() {
     let c = a.confirmed();
     let i = a.intent(&c);
     let t = a.ticket(&c, &i, DataAccess::Read);
-    let b = a.ticket_inputs(&r, &c, &i, &a.read_target);
+    let history = a.ticket_history(&r, &c, &i);
+    let b = history.inputs(&a.read_target);
     assert_eq!(t.bind(&b, 10100), Ok(()));
     fail(t.bind(&b, D));
     for mutate in [
@@ -913,7 +917,7 @@ fn ticket_scope_limit_grant_profile_and_deadline() {
         |t: &mut DataTicket| t.payload.bytes = 65,
         |t: &mut DataTicket| t.target = d(99),
         |t: &mut DataTicket| t.limit_bytes = 63,
-        |t: &mut DataTicket| t.runtime_deadline_ms += 1,
+        |t: &mut DataTicket| t.max_execution_ms = Some(2001),
         |t: &mut DataTicket| t.intent_digest = d(99),
         |t: &mut DataTicket| t.confirmation_digest = d(99),
         |t: &mut DataTicket| t.correlation.fence += 1,
@@ -932,15 +936,15 @@ fn ticket_scope_limit_grant_profile_and_deadline() {
         body: wrong.clone(),
         signature: sig(),
     });
-    fail(wrong.bind(&a.ticket_inputs(&r, &c, &i, &target), 10100));
+    fail(wrong.bind(&a.ticket_history(&r, &c, &i).inputs(&target), 10100));
     let stage = a.ticket(&c, &i, DataAccess::StageWrite);
     assert_eq!(
-        stage.bind(&a.ticket_inputs(&r, &c, &i, &a.stage_target), 10100),
+        stage.bind(&a.ticket_history(&r, &c, &i).inputs(&a.stage_target), 10100),
         Ok(())
     );
     let mut wrong = stage;
     wrong.context.purpose = Purpose::DataAccess;
-    fail(wrong.bind(&a.ticket_inputs(&r, &c, &i, &a.stage_target), 10100));
+    fail(wrong.bind(&a.ticket_history(&r, &c, &i).inputs(&a.stage_target), 10100));
     // Rehashed grant/hold/confirm/intent/ticket with inconsistent semantic binding.
     let mut f = a.clone();
     f.grant.requirement_digest = d(98);
@@ -954,7 +958,7 @@ fn ticket_scope_limit_grant_profile_and_deadline() {
         signature: sig(),
     });
     fail(f.admission.bind(&f.inputs(), NOW));
-    fail(ticket.bind(&f.ticket_inputs(&r, &c, &i, &f.read_target), 10100));
+    fail(ticket.bind(&f.ticket_history(&r, &c, &i).inputs(&f.read_target), 10100));
     let mut f = a.clone();
     f.executor.permissions.0[0].limit = 63;
     f.announcement.executors.0[0].descriptor_digest = digest(&f.executor).unwrap();
@@ -963,7 +967,7 @@ fn ticket_scope_limit_grant_profile_and_deadline() {
     let c = f.confirmed();
     let i = f.intent(&c);
     let ticket = f.ticket(&c, &i, DataAccess::Read);
-    fail(ticket.bind(&f.ticket_inputs(&r, &c, &i, &f.read_target), 10100));
+    fail(ticket.bind(&f.ticket_history(&r, &c, &i).inputs(&f.read_target), 10100));
 }
 #[test]
 fn original_signed_ack_recovery_receipt_and_no_dispatch() {
@@ -978,12 +982,17 @@ fn original_signed_ack_recovery_receipt_and_no_dispatch() {
         c.committed_ms,
         14000,
     );
+    let start = f.signed_start(&i);
+    let barrier = f.signed_barrier(&i);
+    let barrier_digest = Some(digest(&barrier).unwrap());
     let records = ReleaseRecords {
         task: &f.task,
         admission: &f.admission,
         confirm_request: &request,
         confirmation: Some(&confirmation),
         intent: Some(&i),
+        start_command: Some(&start),
+        start_evidence: Some(&barrier),
         recovery: None,
         recovery_fence: None,
     };
@@ -991,11 +1000,12 @@ fn original_signed_ack_recovery_receipt_and_no_dispatch() {
         correlation: i.correlation.clone(),
         confirmation_digest: digest(&c).unwrap(),
         intent_digest: digest(&i).unwrap(),
+        start_evidence_digest: barrier_digest,
         terminal: TerminalState::Completed,
         evidence: EvidenceKind::OriginalProcessStopped,
         evidence_digest: d(20),
         result: Some(d(21)),
-        stopped_custody_rev: 3,
+        stopped_custody_rev: 4,
         stopped_ms: 12100,
     };
     let signed = f.control(ControlBody::TerminalAck(ack.clone()), 33, 12100, 14000);
@@ -1021,11 +1031,12 @@ fn original_signed_ack_recovery_receipt_and_no_dispatch() {
         correlation: i.correlation.clone(),
         confirmation_digest: Some(digest(&c).unwrap()),
         intent_digest: Some(digest(&i).unwrap()),
+        start_evidence_digest: barrier_digest,
         receipt: ReceiptId([23; 16]),
         proof_digest: proof.proof_digest().unwrap(),
         evidence_digest: ack.evidence_digest,
         evidence: ack.evidence,
-        stopped_custody_rev: 3,
+        stopped_custody_rev: 4,
         settled_ms: 12101,
     };
     roundtrip(&receipt);
@@ -1037,21 +1048,37 @@ fn original_signed_ack_recovery_receipt_and_no_dispatch() {
     wrong.stopped_custody_rev += 1;
     fail(wrong.matches_proof(&proof));
     let recovery = f.recovery(Some(&c), Some(&i));
+    let original = StartRecords {
+        hold: &f.hold,
+        admission: &f.admission,
+        task: &f.task,
+        confirm_request: &request,
+        confirmation: &confirmation,
+        intent: &i,
+        start_command: &start,
+    };
     assert_eq!(
-        recovery
-            .body
-            .bind(&f.hold, Some(&c), Some(&i), &f.policy, 15100),
+        recovery.body.bind(
+            &f.hold,
+            Some(&c),
+            Some(&i),
+            Some(&barrier),
+            Some(&original),
+            &f.policy,
+            15100
+        ),
         Ok(())
     );
     let recovered = Reconciliation {
         correlation: i.correlation.clone(),
         confirmation_digest: digest(&c).unwrap(),
         intent_digest: Some(digest(&i).unwrap()),
+        start_evidence_digest: barrier_digest,
         recovery_binding_digest: digest(&recovery).unwrap(),
         recovery_commitment: f.hold.recovery_commitment,
         evidence: EvidenceKind::RecoveredStopped,
         evidence_digest: d(22),
-        stopped_custody_rev: 3,
+        stopped_custody_rev: 4,
         stopped_ms: 15100,
     };
     let rp = ReleaseProof::Recovery(f.control(
@@ -1076,9 +1103,10 @@ fn original_signed_ack_recovery_receipt_and_no_dispatch() {
         confirmation_digest: Some(digest(&c).unwrap()),
         rejection_digest: None,
         intent_digest: Some(digest(&i).unwrap()),
-        evidence: EvidenceKind::NeverEnqueued,
+        start_evidence_digest: barrier_digest,
+        evidence: EvidenceKind::NeverEffected,
         evidence_digest: d(24),
-        stopped_custody_rev: 3,
+        stopped_custody_rev: 4,
         stopped_ms: 15100,
     };
     let np = ReleaseProof::NeverDispatched(f.control(
@@ -1163,6 +1191,7 @@ fn late_recovery_fence_exact_tombstone_and_no_effect_structure() {
         confirmation_digest: None,
         rejection_digest: Some(digest(&rejection).unwrap()),
         intent_digest: None,
+        start_evidence_digest: None,
         evidence: EvidenceKind::NeverEnqueued,
         evidence_digest: d(78),
         stopped_custody_rev: 5,
@@ -1180,10 +1209,22 @@ fn late_recovery_fence_exact_tombstone_and_no_effect_structure() {
         confirm_request: &request,
         confirmation: Some(&signed_rejection),
         intent: None,
+        start_command: None,
+        start_evidence: None,
         recovery: Some(&recovery),
         recovery_fence: Some(&signed_fence),
     };
     assert_eq!(proof.matches_hold(&f.hold, &records), Ok(())); // structural only, barrier must be proven by real Node
+                                                               // The fence binding is historical evidence at rejection, not a fresh
+                                                               // recovery credential for a later proof issuance.
+    let historical_proof = ReleaseProof::NeverDispatched(f.control(
+        ControlBody::NoDispatchProof(no.clone()),
+        41,
+        34000,
+        35000,
+    ));
+    fail(recovery.body.context.validity.live(34000, 0));
+    assert_eq!(historical_proof.matches_hold(&f.hold, &records), Ok(()));
     let missing = ReleaseRecords {
         confirmation: None,
         ..records
@@ -1280,24 +1321,22 @@ fn exact_correlation_mutations_and_runtime_overflow() {
             confirmation_digest: wrong.confirmation_digest,
             intent_digest: digest(&wrong).unwrap_or(d(99)),
             dispatch_deadline_ms: wrong.dispatch_deadline_ms,
-            runtime_deadline_ms: wrong.runtime_deadline_ms,
+            max_execution_ms: wrong.max_execution_ms,
         };
         fail(wrong.bind(&f.hold, &f.admission, &f.task, &r, &c));
         fail(start.bind(&f.hold, &f.admission, &f.task, &r, &c, &wrong));
     }
-    let mut t = f.task.clone();
-    let mut a = f.admission.clone();
-    t.requirement.window = Validity {
-        issued_ms: u64::MAX - 10000,
-        expires_ms: u64::MAX,
-    };
-    a.context.validity = t.requirement.window.clone();
-    a.dispatch_deadline_ms = u64::MAX;
-    a.requirement_digest = t.semantic_digest().unwrap();
-    assert_eq!(runtime_deadline(&t, &a, u64::MAX - 1), Err(Error::Overflow));
-    let mut a = f.admission.clone();
-    a.dispatch_deadline_ms = INTENT_MS + 10;
-    assert_eq!(runtime_deadline(&f.task, &a, INTENT_MS), Ok(INTENT_MS + 10));
+    assert_eq!(
+        execution_deadline(u64::MAX - 1, Some(2000)),
+        Err(Error::Overflow)
+    );
+    assert_eq!(
+        execution_deadline(BARRIER_MS, Some(24 * 60 * 60 * 1000)),
+        Ok(Some(BARRIER_MS + 24 * 60 * 60 * 1000))
+    );
+    assert_eq!(execution_deadline(BARRIER_MS, None), Ok(None));
+    fail(execution_deadline(0, None));
+    fail(execution_deadline(BARRIER_MS, Some(0)));
 }
 #[test]
 fn rehashed_missing_data_permission_and_foreign_profile_denied() {
@@ -1315,7 +1354,14 @@ fn rehashed_missing_data_permission_and_foreign_profile_denied() {
     f.authorization.profile = p.clone();
     f.provision.profile = p.clone();
     f.admission.profile = p.clone();
-    f.hold.profile = p;
+    f.hold.profile = p.clone();
+    f.provider_policy.rules.0[0].profile = p;
+    f.snapshot.node_policy_digest = digest(&f.provider_policy).unwrap();
+    f.announcement.node_policy_digest = f.snapshot.node_policy_digest;
+    f.executor.policy_digest = f.snapshot.node_policy_digest;
+    f.authorization.node_policy_digest = f.snapshot.node_policy_digest;
+    f.admission.placement.node_policy_digest = f.snapshot.node_policy_digest;
+    f.announcement.executors.0[0].descriptor_digest = digest(&f.executor).unwrap();
     f.provision.manifest_digest = f.profile.manifest_digest;
     f.authorization.manifest_digest = f.profile.manifest_digest;
     f.admission.placement.manifest_digest = f.profile.manifest_digest;
@@ -1329,7 +1375,7 @@ fn rehashed_missing_data_permission_and_foreign_profile_denied() {
     let c = f.confirmed();
     let i = f.intent(&c);
     let ticket = f.ticket(&c, &i, DataAccess::Read);
-    fail(ticket.bind(&f.ticket_inputs(&r, &c, &i, &f.read_target), 10100));
+    fail(ticket.bind(&f.ticket_history(&r, &c, &i).inputs(&f.read_target), 10100));
     // A rehashed different profile in the admission cannot match the task.
     let mut f = a.clone();
     f.admission.profile.identity = d(98);
@@ -1343,19 +1389,19 @@ fn rehashed_missing_data_permission_and_foreign_profile_denied() {
         confirmed_custody_rev: c.committed_custody_rev,
         dispatch_deadline_ms: DD,
         intent_ms: INTENT_MS,
-        runtime_deadline_ms: D,
+        max_execution_ms: Some(2000),
     };
     let ticket = f.ticket(&c, &i, DataAccess::Read);
-    fail(ticket.bind(&f.ticket_inputs(&r, &c, &i, &f.read_target), 10100));
+    fail(ticket.bind(&f.ticket_history(&r, &c, &i).inputs(&f.read_target), 10100));
     let r = a.confirm();
     let c = a.confirmed();
     let i = a.intent(&c);
     let mut ticket = a.ticket(&c, &i, DataAccess::Read);
     ticket.context.validity.issued_ms = NOW;
-    fail(ticket.bind(&a.ticket_inputs(&r, &c, &i, &a.read_target), 10100));
+    fail(ticket.bind(&a.ticket_history(&r, &c, &i).inputs(&a.read_target), 10100));
     let mut ticket = a.ticket(&c, &i, DataAccess::StageWrite);
     ticket.payload.schema_digest = d(99);
-    fail(ticket.bind(&a.ticket_inputs(&r, &c, &i, &a.stage_target), 10100));
+    fail(ticket.bind(&a.ticket_history(&r, &c, &i).inputs(&a.stage_target), 10100));
 }
 #[test]
 fn placement_control_evidence_exact_and_scopes_bounded() {
@@ -1567,4 +1613,766 @@ fn control_scope_configuration_validates_host_even_without_scopes() {
         ..scope
     });
     assert_eq!(validate_control_scopes(host, &maximum), Err(Error::Limit));
+}
+
+#[test]
+fn duration_terms_do_not_extend_start_validity_or_confuse_estimate_and_cap() {
+    const HOURS: u64 = 2 * 60 * 60 * 1000;
+    let f = fixture_with_terms(
+        "compute",
+        "sha256",
+        DurationTerms {
+            estimate_ms: None,
+            max_execution_ms: Some(HOURS),
+        },
+        false,
+    );
+    assert_eq!(MAX_TTL_MS, 300_000);
+    fail(encode(&Validity {
+        issued_ms: 1,
+        expires_ms: HOURS,
+    }));
+    assert_eq!(f.admission.bind(&f.inputs(), NOW), Ok(()));
+    let r = f.confirm();
+    let c = f.confirmed();
+    let i = f.intent(&c);
+    let h = f.ticket_history(&r, &c, &i);
+    assert_eq!(i.max_execution_ms, Some(HOURS));
+    assert_eq!(f.barrier(&i).runtime_deadline_ms, Some(BARRIER_MS + HOURS));
+    assert_eq!(
+        ExecutionBarrier::bind_signed(&h.barrier, &h.start_records(), DD + 1)
+            .unwrap()
+            .barrier_ms,
+        BARRIER_MS
+    );
+    fail(i.live_start(DD));
+    fail(f.start(&i).live_start(DD));
+    let accept = DurationAcceptance {
+        max_execution_ms: Some(HOURS),
+        allow_unbounded: false,
+        max_estimate_ms: Some(6000),
+        allow_unknown_estimate: false,
+    };
+    assert!(!accept.permits(&DurationTerms {
+        estimate_ms: Some(100),
+        max_execution_ms: None
+    }));
+    assert!(!accept.permits(&DurationTerms {
+        estimate_ms: None,
+        max_execution_ms: Some(HOURS)
+    }));
+    assert!(!accept.permits(&DurationTerms {
+        estimate_ms: Some(6001),
+        max_execution_ms: Some(HOURS)
+    }));
+    assert!(!accept.permits(&DurationTerms {
+        estimate_ms: Some(100),
+        max_execution_ms: Some(HOURS + 1)
+    }));
+    assert!(accept.permits(&DurationTerms {
+        estimate_ms: Some(100),
+        max_execution_ms: Some(HOURS)
+    }));
+    let mut policy = f.task.requirement.policy.clone();
+    policy.duration.estimate_ms = Some(0);
+    fail(encode(&policy));
+    policy = f.task.requirement.policy.clone();
+    policy.duration.max_execution_ms = Some(0);
+    fail(encode(&policy));
+    let mut p = f.policy.clone();
+    p.execution.duration.max_execution_ms = Some(HOURS);
+    fail(encode(&p)); // Some max cannot allow unbounded
+    let mut p = f.policy.clone();
+    p.execution.continuation.0.clear();
+    fail(p.permits_task(&f.task, &f.profile, &f.manifest));
+    let mut p = f.policy.clone();
+    p.execution.continuation = List(vec![ContinuationMode::StopOnAuthorityLoss]);
+    fail(p.permits_task(&f.task, &f.profile, &f.manifest));
+    let f = fixture_with_terms(
+        "compute",
+        "sha256",
+        DurationTerms {
+            estimate_ms: Some(10),
+            max_execution_ms: None,
+        },
+        true,
+    );
+    fail(f.admission.bind(&f.inputs(), NOW)); // profile requires TimeLimit
+}
+
+#[test]
+fn provider_policy_exact_eligibility_and_union_guarantees() {
+    let f = fixture("compute", "sha256");
+    roundtrip(&f.provider_policy);
+    for mutate in [
+        |p: &mut ProviderPolicy| p.rules.0.clear(),
+        |p: &mut ProviderPolicy| p.rules.0[0].operation = q("compute", "other"),
+        |p: &mut ProviderPolicy| p.rules.0[0].module = q("compute", "other"),
+        |p: &mut ProviderPolicy| p.rules.0[0].profile.identity = d(99),
+        |p: &mut ProviderPolicy| p.rules.0[0].executor = ExecutorId([99; 16]),
+        |p: &mut ProviderPolicy| p.rules.0[0].bounds.axes.0[0].max = 900,
+        |p: &mut ProviderPolicy| p.rules.0[0].permissions.0[0].limit = 63,
+        |p: &mut ProviderPolicy| {
+            p.rules.0[0].continuation = List(vec![ContinuationMode::StopOnAuthorityLoss])
+        },
+        |p: &mut ProviderPolicy| {
+            p.rules.0[0].duration = DurationAcceptance {
+                max_execution_ms: Some(1999),
+                allow_unbounded: false,
+                max_estimate_ms: None,
+                allow_unknown_estimate: true,
+            }
+        },
+        |p: &mut ProviderPolicy| p.rules.0[0].duration.max_estimate_ms = Some(1799),
+        |p: &mut ProviderPolicy| {
+            p.rules.0[0].required_guarantees = List(vec![GuaranteeRef {
+                kind: GuaranteeKind::OriginalStop,
+                scheme: d(99),
+            }])
+        },
+    ] {
+        let mut x = f.clone();
+        mutate(&mut x.provider_policy);
+        x.rehash_provider();
+        fail(x.admission.bind(&x.inputs(), NOW));
+    }
+    let mut x = f.clone();
+    x.provider_policy.generation += 1;
+    fail(x.admission.bind(&x.inputs(), NOW));
+    let mut x = f.clone();
+    x.provider_policy.base_policy_digest = d(99);
+    fail(x.admission.bind(&x.inputs(), NOW));
+    let mut x = f.clone();
+    x.provider_policy.rules.0[0].module = q("other", "module");
+    fail(encode(&x.provider_policy));
+    let mut x = f.clone();
+    x.provider_policy.base_policy_digest = d(0);
+    fail(encode(&x.provider_policy));
+    let mut x = f.clone();
+    x.provider_policy
+        .rules
+        .0
+        .push(x.provider_policy.rules.0[0].clone());
+    fail(encode(&x.provider_policy));
+    let mut x = f.clone();
+    x.authorization.time_limit = None;
+    x.rehash();
+    fail(x.admission.bind(&x.inputs(), NOW));
+    let mut x = f.clone();
+    x.authorization.time_limit.as_mut().unwrap().scheme = d(99);
+    x.rehash();
+    fail(x.admission.bind(&x.inputs(), NOW));
+    let mut x = f.clone();
+    x.provider_policy.rules.0[0].required_guarantees = List(vec![GuaranteeRef {
+        kind: GuaranteeKind::StorageLimit,
+        scheme: d(99),
+    }]);
+    x.rehash_provider();
+    fail(x.admission.bind(&x.inputs(), NOW));
+    x.executor.guarantees.0.push(GuaranteeEvidence {
+        kind: GuaranteeKind::StorageLimit,
+        scheme: d(99),
+        evidence: d(98),
+        validity: window(),
+    });
+    x.rehash_provider();
+    assert_eq!(x.admission.bind(&x.inputs(), NOW), Ok(()));
+    x.executor
+        .guarantees
+        .0
+        .last_mut()
+        .unwrap()
+        .validity
+        .expires_ms = DD - 1;
+    x.rehash_provider();
+    fail(x.admission.bind(&x.inputs(), NOW));
+    x.executor
+        .guarantees
+        .0
+        .last_mut()
+        .unwrap()
+        .validity
+        .expires_ms = DD;
+    x.rehash_provider();
+    assert_eq!(x.admission.bind(&x.inputs(), NOW), Ok(()));
+    let mut x = fixture_with_terms(
+        "compute",
+        "sha256",
+        DurationTerms {
+            estimate_ms: None,
+            max_execution_ms: None,
+        },
+        false,
+    );
+    assert_eq!(x.admission.bind(&x.inputs(), NOW), Ok(()));
+    x.provider_policy.rules.0[0].duration.allow_unknown_estimate = false;
+    x.rehash_provider();
+    fail(x.admission.bind(&x.inputs(), NOW));
+    let mut x = fixture_with_terms(
+        "compute",
+        "sha256",
+        DurationTerms {
+            estimate_ms: Some(100),
+            max_execution_ms: None,
+        },
+        false,
+    );
+    x.provider_policy.rules.0[0].duration = DurationAcceptance {
+        max_execution_ms: Some(9999),
+        allow_unbounded: false,
+        max_estimate_ms: None,
+        allow_unknown_estimate: true,
+    };
+    x.rehash_provider();
+    fail(x.admission.bind(&x.inputs(), NOW));
+    let mut x = fixture_with_terms(
+        "compute",
+        "sha256",
+        DurationTerms {
+            estimate_ms: Some(100),
+            max_execution_ms: None,
+        },
+        false,
+    );
+    x.provider_policy.rules.0[0].required_guarantees = List(vec![GuaranteeRef {
+        kind: GuaranteeKind::TimeLimit,
+        scheme: d(84),
+    }]);
+    x.rehash_provider();
+    fail(x.admission.bind(&x.inputs(), NOW));
+}
+
+#[test]
+fn exact_barrier_wrapper_historical_not_new_start() {
+    let f = fixture("compute", "sha256");
+    let r = f.confirm();
+    let c = f.confirmed();
+    let i = f.intent(&c);
+    let h = f.ticket_history(&r, &c, &i);
+    let orig = h.start_records();
+    assert_eq!(orig.bind(), Ok(()));
+    assert_eq!(i.bind_grant(&f.admission, &h.grant), Ok(()));
+    let b = f.barrier(&i);
+    roundtrip(&b);
+    roundtrip(&h.barrier);
+    assert_eq!(
+        ExecutionBarrier::bind_signed(&h.barrier, &orig, 15000),
+        Ok(&b)
+    );
+    fail(ExecutionBarrier::bind_signed(
+        &h.barrier,
+        &orig,
+        BARRIER_MS - 1,
+    ));
+    fail(ExecutionBarrier::bind_signed(
+        &h.start_command,
+        &orig,
+        15000,
+    ));
+    for mutate in [
+        |b: &mut ExecutionBarrier| b.correlation.fence += 1,
+        |b: &mut ExecutionBarrier| b.confirmation_digest = d(99),
+        |b: &mut ExecutionBarrier| b.intent_digest = d(99),
+        |b: &mut ExecutionBarrier| b.start_command_digest = d(99),
+        |b: &mut ExecutionBarrier| b.execution_policy_digest = d(99),
+        |b: &mut ExecutionBarrier| b.runtime_deadline_ms = None,
+        |b: &mut ExecutionBarrier| b.runtime_deadline_ms = Some(D + 1),
+        |b: &mut ExecutionBarrier| b.barrier_custody_rev = 2,
+        |b: &mut ExecutionBarrier| b.barrier_ms = DD,
+        |b: &mut ExecutionBarrier| b.evidence_digest = d(0),
+    ] {
+        let mut x = b.clone();
+        mutate(&mut x);
+        fail(x.bind(&orig, 15000));
+    }
+    let mut foreign = h.start_command.clone();
+    foreign.signature.0 .0[0] = 1;
+    let altered = StartRecords {
+        start_command: &foreign,
+        ..orig
+    };
+    fail(b.bind(&altered, 15000));
+    let mut late = h.start_command.clone();
+    late.message.context.validity.issued_ms = INTENT_MS - 1;
+    let altered = StartRecords {
+        start_command: &late,
+        ..altered
+    };
+    fail(altered.bind());
+    let mut wrong = h.barrier.clone();
+    wrong.message.context.role = ControlRole::NodeConfirmation;
+    fail(encode(&wrong));
+    let mut wrong = h.barrier.clone();
+    wrong.message.context.validity.issued_ms = BARRIER_MS - 1;
+    fail(encode(&wrong));
+    let mut wrong = h.barrier.clone();
+    wrong.signature.0 .0[0] = 1;
+    let t = f.ticket(&c, &i, DataAccess::Read);
+    let mut inputs = h.inputs(&f.read_target);
+    inputs.barrier = Some(&wrong);
+    fail(t.bind(&inputs, 10100));
+}
+
+#[test]
+fn signed_data_phases_no_circular_first_effect_and_short_cap() {
+    let f = fixture("compute", "sha256");
+    let r = f.confirm();
+    let c = f.confirmed();
+    let i = f.intent(&c);
+    let h = f.ticket_history(&r, &c, &i);
+    let pre = f.read_phase_ticket(&c, &i, DataPhase::PreBarrierRead);
+    let first = f.read_phase_ticket(&c, &i, DataPhase::FirstEffectRead);
+    let active = f.ticket(&c, &i, DataAccess::Read);
+    let mut pre_scope = h.inputs(&f.read_target);
+    pre_scope.phase = DataPhase::PreBarrierRead;
+    pre_scope.barrier = None;
+    pre_scope.first_effect_accepted_ms = None;
+    assert_eq!(pre.bind(&pre_scope, INTENT_MS + 1), Ok(()));
+    fail(pre.bind(&pre_scope, DD));
+    fail(first.bind(&pre_scope, 10100));
+    fail(active.bind(&pre_scope, 10100));
+    let mut first_scope = h.inputs(&f.read_target);
+    first_scope.phase = DataPhase::FirstEffectRead;
+    first_scope.first_effect_accepted_ms = None;
+    assert_eq!(first.bind(&first_scope, BARRIER_MS), Ok(())); // no acceptance required yet; actual permit and mediation remain Node's authority
+    fail(first.bind(&first_scope, DD));
+    fail(active.bind(&first_scope, 10100));
+    fail(pre.bind(&first_scope, 10100));
+    first_scope.first_effect_accepted_ms = Some(ACCEPTED_MS);
+    fail(first.bind(&first_scope, 10100));
+    let mut active_scope = h.inputs(&f.read_target);
+    active_scope.first_effect_accepted_ms = None;
+    fail(active.bind(&active_scope, 10100));
+    active_scope.first_effect_accepted_ms = Some(ACCEPTED_MS + 1);
+    fail(active.bind(&active_scope, 10100));
+    active_scope.first_effect_accepted_ms = Some(ACCEPTED_MS);
+    assert_eq!(active.bind(&active_scope, 10100), Ok(()));
+    let mut stage = f.ticket(&c, &i, DataAccess::StageWrite);
+    stage.phase = DataPhase::FirstEffectRead;
+    fail(encode(&stage));
+    stage.phase = DataPhase::PreBarrierRead;
+    stage.start_evidence_digest = None;
+    fail(encode(&stage));
+    let mut t = first.clone();
+    t.access = DataAccess::PublishResult;
+    t.context.purpose = Purpose::ResultPublication;
+    fail(encode(&t));
+    first_scope.first_effect_accepted_ms = None;
+    assert_eq!(first.bind(&first_scope, 10100), Ok(()));
+    let mut t = first.clone();
+    t.context.validity.expires_ms = DD + 1;
+    fail(t.bind(&first_scope, 10100));
+    let short = fixture_with_terms(
+        "compute",
+        "sha256",
+        DurationTerms {
+            estimate_ms: None,
+            max_execution_ms: Some(1),
+        },
+        false,
+    );
+    let r = short.confirm();
+    let c = short.confirmed();
+    let i = short.intent(&c);
+    let h = short.ticket_history(&r, &c, &i);
+    let t = short.read_phase_ticket(&c, &i, DataPhase::FirstEffectRead);
+    let mut b = h.inputs(&short.read_target);
+    b.phase = DataPhase::FirstEffectRead;
+    b.first_effect_accepted_ms = None;
+    assert_eq!(t.bind(&b, BARRIER_MS), Ok(()));
+    fail(t.bind(&b, BARRIER_MS + 1)); // cap wins even though Dd remains live
+    let mut t = t.clone();
+    t.context.validity.expires_ms = BARRIER_MS + 2;
+    fail(t.bind(&b, BARRIER_MS));
+}
+
+#[test]
+fn active_fresh_scope_after_start_ttl_and_multiday_no_renewed_start() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    for (cap, now) in [
+        (Some(2 * HOUR), BARRIER_MS + 300_001),
+        (Some(48 * HOUR), BARRIER_MS + 24 * HOUR),
+        (None, BARRIER_MS + 24 * HOUR),
+    ] {
+        let f = fixture_with_terms(
+            "compute",
+            "sha256",
+            DurationTerms {
+                estimate_ms: None,
+                max_execution_ms: cap,
+            },
+            false,
+        );
+        assert_eq!(f.admission.bind(&f.inputs(), NOW), Ok(()));
+        let r = f.confirm();
+        let c = f.confirmed();
+        let i = f.intent(&c);
+        let h = f.ticket_history(&r, &c, &i);
+        assert_eq!(
+            f.barrier(&i).runtime_deadline_ms,
+            cap.map(|m| BARRIER_MS + m)
+        );
+        fail(h.start_command.message.context.validity.live(now, 0));
+        fail(i.live_start(now));
+        fail(f.grant.context.validity.live(now, 0));
+        let mut current = f.policy.clone();
+        current.generation = 2;
+        for k in &mut current.keys.0 {
+            k.key = KeyId([98; 16]);
+        }
+        let mut ticket = f.ticket(&c, &i, DataAccess::Read);
+        ticket.context.policy_generation = 2;
+        ticket.context.key = KeyId([98; 16]);
+        ticket.context.validity = Validity {
+            issued_ms: now - 1,
+            expires_ms: now + 1000,
+        };
+        let mut scope = h.inputs(&f.read_target);
+        scope.current_policy = &current;
+        scope.current_scope_horizon_ms = now + 1000;
+        scope.confirmed_through_ms = Some(now - 1);
+        assert_eq!(ticket.bind(&scope, now), Ok(())); // original owner session is only historical, fresh authority is independent
+        let mut stale = h.inputs(&f.read_target);
+        stale.current_policy = &current;
+        stale.current_scope_horizon_ms = now + 1000;
+        stale.confirmed_through_ms = None;
+        fail(ticket.bind(&stale, now));
+        stale.confirmed_through_ms = Some(now - 5000);
+        fail(ticket.bind(&stale, now));
+        stale.confirmed_through_ms = Some(now + 1);
+        fail(ticket.bind(&stale, now));
+        let mut denied = current.clone();
+        denied
+            .payload_schemas
+            .0
+            .retain(|s| s != &f.read_target.schema);
+        scope.current_policy = &denied;
+        fail(ticket.bind(&scope, now));
+        scope.current_policy = &current;
+        scope.current_scope_horizon_ms = now + 999;
+        fail(ticket.bind(&scope, now));
+        scope.current_scope_horizon_ms = now + 1000;
+        let mut wrong = ticket.clone();
+        wrong.context.policy_generation = 1;
+        fail(wrong.bind(&scope, now));
+        let mut wrong = ticket.clone();
+        wrong.context.key = KeyId([99; 16]);
+        fail(wrong.bind(&scope, now));
+        assert_eq!(ticket.replay_key(), wrong.replay_key()); // rotation does not reset issuer/ticket nonce space
+        if let Some(m) = cap {
+            let end = BARRIER_MS + m;
+            ticket.context.validity = Validity {
+                issued_ms: end - 1,
+                expires_ms: end + 1,
+            };
+            scope.current_scope_horizon_ms = end + 1000;
+            scope.confirmed_through_ms = Some(end - 1);
+            fail(ticket.bind(&scope, end - 1));
+            ticket.context.validity.expires_ms = end;
+            assert_eq!(ticket.bind(&scope, end - 1), Ok(()));
+            fail(ticket.bind(&scope, end));
+        }
+    }
+}
+
+#[test]
+fn result_publication_distinct_original_target_and_fresh_scope() {
+    let f = fixture("compute", "sha256");
+    let r = f.confirm();
+    let c = f.confirmed();
+    let i = f.intent(&c);
+    let h = f.ticket_history(&r, &c, &i);
+    let result = f.result_commit(&i);
+    roundtrip(&result);
+    roundtrip(&SignedResultCommit {
+        body: result.clone(),
+        signature: sig(),
+    });
+    let scope = h.inputs(&f.result_target);
+    assert_eq!(result.bind(&scope, 10100), Ok(()));
+    fail(result.bind(&scope, D));
+    fail(result.bind(&h.inputs(&f.stage_target), 10100));
+    for mutate in [
+        |r: &mut ResultCommit| r.staged_digest = d(0),
+        |r: &mut ResultCommit| r.start_evidence_digest = d(99),
+        |r: &mut ResultCommit| r.target = d(99),
+        |r: &mut ResultCommit| r.intent_digest = d(99),
+        |r: &mut ResultCommit| r.payload.schema_digest = d(99),
+        |r: &mut ResultCommit| r.payload.bytes = 129,
+        |r: &mut ResultCommit| r.context.purpose = Purpose::StageWrite,
+        |r: &mut ResultCommit| r.context.issuer = AuthorityId([99; 16]),
+    ] {
+        let mut x = result.clone();
+        mutate(&mut x);
+        fail(x.bind(&scope, 10100));
+    }
+    let mut early = h.inputs(&f.result_target);
+    early.phase = DataPhase::FirstEffectRead;
+    early.first_effect_accepted_ms = None;
+    fail(result.bind(&early, 10100));
+    let mut current = f.policy.clone();
+    current
+        .keys
+        .0
+        .retain(|s| s.purpose != Purpose::ResultPublication);
+    let mut denied = h.inputs(&f.result_target);
+    denied.current_policy = &current;
+    fail(result.bind(&denied, 10100));
+    let mut stale = h.inputs(&f.result_target);
+    stale.confirmed_through_ms = None;
+    fail(result.bind(&stale, 10100));
+    let mut x = f.clone();
+    x.task.requirement.result_target = None;
+    let semantic = x.task.semantic_digest().unwrap();
+    x.grant.requirement_digest = semantic;
+    x.admission.requirement_digest = semantic;
+    x.hold.semantic_digest = semantic;
+    x.rehash();
+    assert_eq!(x.admission.bind(&x.inputs(), NOW), Ok(()));
+    let r = x.confirm();
+    let c = x.confirmed();
+    let i = x.intent(&c);
+    let h = x.ticket_history(&r, &c, &i);
+    let result = x.result_commit(&i);
+    fail(result.bind(&h.inputs(&x.result_target), 10100));
+}
+
+#[test]
+fn recovery_exact_barrier_or_positive_no_effect_never_wildcard() {
+    let f = fixture("compute", "sha256");
+    let r = f.confirm();
+    let c = f.confirmed();
+    let i = f.intent(&c);
+    let h = f.ticket_history(&r, &c, &i);
+    let orig = h.start_records();
+    let known = f.recovery(Some(&c), Some(&i));
+    let mut unknown = known.clone();
+    unknown.body.start_evidence_digest = None;
+    assert_eq!(
+        unknown.body.bind(
+            &f.hold,
+            Some(&c),
+            Some(&i),
+            None,
+            Some(&orig),
+            &f.policy,
+            15100
+        ),
+        Ok(())
+    ); // status only, not proof
+    fail(unknown.body.bind(
+        &f.hold,
+        Some(&c),
+        Some(&i),
+        Some(&h.barrier),
+        Some(&orig),
+        &f.policy,
+        15100,
+    ));
+    assert_eq!(
+        known.body.bind(
+            &f.hold,
+            Some(&c),
+            Some(&i),
+            Some(&h.barrier),
+            Some(&orig),
+            &f.policy,
+            15100
+        ),
+        Ok(())
+    );
+    fail(known.body.bind(
+        &f.hold,
+        Some(&c),
+        Some(&i),
+        Some(&h.barrier),
+        None,
+        &f.policy,
+        15100,
+    ));
+    let mut changed = h.barrier.clone();
+    changed.signature.0 .0[0] = 1;
+    fail(known.body.bind(
+        &f.hold,
+        Some(&c),
+        Some(&i),
+        Some(&changed),
+        Some(&orig),
+        &f.policy,
+        15100,
+    ));
+    let records = ReleaseRecords {
+        task: &f.task,
+        admission: &f.admission,
+        confirm_request: &h.confirm_request,
+        confirmation: Some(&h.confirmation),
+        intent: Some(&i),
+        start_command: Some(&h.start_command),
+        start_evidence: Some(&h.barrier),
+        recovery: Some(&known),
+        recovery_fence: None,
+    };
+    let evidence = Some(digest(&h.barrier).unwrap());
+    let nd = NoDispatchProof {
+        correlation: i.correlation.clone(),
+        confirmation_digest: Some(i.confirmation_digest),
+        rejection_digest: None,
+        intent_digest: Some(digest(&i).unwrap()),
+        start_evidence_digest: None,
+        evidence: EvidenceKind::NeverEnqueued,
+        evidence_digest: d(90),
+        stopped_custody_rev: 4,
+        stopped_ms: 15100,
+    };
+    let proof = ReleaseProof::NeverDispatched(f.control(
+        ControlBody::NoDispatchProof(nd.clone()),
+        92,
+        15100,
+        17000,
+    ));
+    fail(proof.matches_hold(&f.hold, &records));
+    let no_barrier = ReleaseRecords {
+        start_evidence: None,
+        recovery: Some(&unknown),
+        ..records
+    };
+    assert_eq!(proof.matches_hold(&f.hold, &no_barrier), Ok(())); // requires physical fence proof outside Core
+    let known_recovery_without_barrier = ReleaseRecords {
+        recovery: Some(&known),
+        ..no_barrier
+    };
+    fail(proof.matches_hold(&f.hold, &known_recovery_without_barrier));
+    let direct = ReleaseRecords {
+        recovery: None,
+        ..no_barrier
+    };
+    assert_eq!(proof.matches_hold(&f.hold, &direct), Ok(()));
+    let never_enqueued_proof = proof;
+    let mut never_effected = nd.clone();
+    never_effected.start_evidence_digest = evidence;
+    never_effected.evidence = EvidenceKind::NeverEffected;
+    let proof = ReleaseProof::NeverDispatched(f.control(
+        ControlBody::NoDispatchProof(never_effected.clone()),
+        93,
+        15100,
+        17000,
+    ));
+    let records = ReleaseRecords {
+        start_evidence: Some(&h.barrier),
+        recovery: Some(&known),
+        ..no_barrier
+    };
+    assert_eq!(proof.matches_hold(&f.hold, &records), Ok(()));
+    let unknown_recovery_records = ReleaseRecords {
+        recovery: Some(&unknown),
+        ..records
+    };
+    assert!(
+        proof
+            .matches_hold(&f.hold, &unknown_recovery_records)
+            .is_err(),
+        "NeverEffected release accepted with a recovery binding that knows no barrier"
+    );
+    let direct = ReleaseRecords {
+        recovery: None,
+        ..records
+    };
+    assert_eq!(proof.matches_hold(&f.hold, &direct), Ok(()));
+    // In each branch the proof and original records are otherwise valid.
+    // Mutate only the recovery wrapper or its exact signed body.
+    for (proof, original, binding) in [
+        (&never_enqueued_proof, &no_barrier, &unknown),
+        (&proof, &records, &known),
+    ] {
+        for mutate in [
+            |b: &mut SignedRecoveryBinding| b.signature.0 .0.pop().map(|_| ()).unwrap(),
+            |b: &mut SignedRecoveryBinding| b.body.correlation.fence += 1,
+            |b: &mut SignedRecoveryBinding| b.body.confirmation_digest = Some(d(99)),
+            |b: &mut SignedRecoveryBinding| b.body.intent_digest = Some(d(99)),
+            |b: &mut SignedRecoveryBinding| b.body.start_evidence_digest = Some(d(99)),
+            |b: &mut SignedRecoveryBinding| b.body.proof_digest = d(99),
+            |b: &mut SignedRecoveryBinding| b.body.context.validity.expires_ms = 15100,
+            |b: &mut SignedRecoveryBinding| b.body.context.validity.issued_ms = 15101,
+        ] {
+            let mut bad = binding.clone();
+            mutate(&mut bad);
+            let bad_records = ReleaseRecords {
+                recovery: Some(&bad),
+                ..*original
+            };
+            fail(proof.matches_hold(&f.hold, &bad_records));
+        }
+    }
+    let mut bad = never_effected.clone();
+    bad.start_evidence_digest = None;
+    fail(encode(&bad));
+    let recovered = Reconciliation {
+        correlation: i.correlation.clone(),
+        confirmation_digest: i.confirmation_digest,
+        intent_digest: Some(digest(&i).unwrap()),
+        start_evidence_digest: evidence,
+        recovery_binding_digest: digest(&known).unwrap(),
+        recovery_commitment: f.hold.recovery_commitment,
+        evidence: EvidenceKind::RecoveredStopped,
+        evidence_digest: d(91),
+        stopped_custody_rev: 4,
+        stopped_ms: 15100,
+    };
+    let proof = ReleaseProof::Recovery(f.control(
+        ControlBody::Reconciliation(recovered.clone()),
+        94,
+        15100,
+        17000,
+    ));
+    assert_eq!(proof.matches_hold(&f.hold, &records), Ok(()));
+    let bad_records = ReleaseRecords {
+        recovery: Some(&unknown),
+        ..records
+    };
+    fail(proof.matches_hold(&f.hold, &bad_records));
+    let mut bad = recovered.clone();
+    bad.start_evidence_digest = None;
+    fail(encode(&bad));
+    // Cap expired and no permitted publication: positive physical stop remains settleable.
+    let ack = TerminalAck {
+        correlation: i.correlation.clone(),
+        confirmation_digest: i.confirmation_digest,
+        intent_digest: digest(&i).unwrap(),
+        start_evidence_digest: evidence,
+        terminal: TerminalState::Failed,
+        evidence: EvidenceKind::OriginalProcessStopped,
+        evidence_digest: d(92),
+        result: None,
+        stopped_custody_rev: 4,
+        stopped_ms: 15100,
+    };
+    let proof =
+        ReleaseProof::Ack(f.control(ControlBody::TerminalAck(ack.clone()), 95, 15100, 17000));
+    assert_eq!(proof.matches_hold(&f.hold, &bad_records), Ok(()));
+    let mut expired = known.clone();
+    expired.body.context.validity.expires_ms = 15100;
+    let direct_ack = ReleaseRecords {
+        recovery: Some(&expired),
+        ..bad_records
+    };
+    assert_eq!(proof.matches_hold(&f.hold, &direct_ack), Ok(()));
+    let receipt = SettlementReceipt {
+        correlation: i.correlation.clone(),
+        confirmation_digest: Some(i.confirmation_digest),
+        intent_digest: Some(digest(&i).unwrap()),
+        start_evidence_digest: evidence,
+        receipt: ReceiptId([95; 16]),
+        proof_digest: proof.proof_digest().unwrap(),
+        evidence_digest: ack.evidence_digest,
+        evidence: ack.evidence,
+        stopped_custody_rev: 4,
+        settled_ms: 15101,
+    };
+    assert_eq!(receipt.matches_proof(&proof), Ok(()));
+    let mut wrong = receipt.clone();
+    wrong.start_evidence_digest = None;
+    fail(wrong.matches_proof(&proof));
+    let mut wrong = receipt;
+    wrong.start_evidence_digest = Some(d(99));
+    fail(wrong.matches_proof(&proof));
 }

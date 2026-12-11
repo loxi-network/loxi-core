@@ -19,7 +19,7 @@ const path=require('node:path');
     for(let j=0;j<len;j++)b[j]=e.fixture_byte(i,j);
     assert.equal(b.toString('hex'),bytes[i],'exact bytes '+i);
   }
-  assert.equal(e.negative_fixture_count(),16);
-  for(let i=0;i<16;i++)assert.equal(e.negative_fixture(i),1,'negative canon case '+i);
-  console.log('WASM runtime: '+expected.length+' exact vectors and SHA-256; 16 negative canon cases passed');
+  assert.equal(e.negative_fixture_count(),30);
+  for(let i=0;i<30;i++)assert.equal(e.negative_fixture(i),1,'negative canon case '+i);
+  console.log('WASM runtime: '+expected.length+' exact vectors and SHA-256; 30 negative canon cases passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -4,7 +4,9 @@ use sha2::{Digest as _, Sha256};
 pub const NOW: u64 = 10_000;
 pub const DD: u64 = 13_000;
 pub const INTENT_MS: u64 = 10_030;
-pub const D: u64 = 12_030;
+pub const BARRIER_MS: u64 = 10_040;
+pub const ACCEPTED_MS: u64 = 10_050;
+pub const D: u64 = 12_040;
 pub fn n(s: &str) -> Name {
     Name::new(s).unwrap()
 }
@@ -84,6 +86,7 @@ pub struct Fixture {
     pub observation: GridObservation,
     pub inventory: ResourceInventory,
     pub policy: DomainPolicy,
+    pub provider_policy: ProviderPolicy,
     pub grant: OwnerGrant,
     pub admission: Admission,
     pub hold: Hold,
@@ -96,6 +99,7 @@ pub struct Fixture {
     pub grid_charges: ResourceLedgerView,
     pub read_target: DataTarget,
     pub stage_target: DataTarget,
+    pub result_target: DataTarget,
 }
 impl Fixture {
     pub fn inputs(&self) -> BindingInputs<'_> {
@@ -115,6 +119,7 @@ impl Fixture {
             authorization: &self.authorization,
             offer: &self.offer,
             policy: &self.policy,
+            provider_policy: &self.provider_policy,
             grid_charges: &self.grid_charges,
             owner_session: self.grant.session,
             owner_expires_ms: 30_000,
@@ -161,6 +166,23 @@ impl Fixture {
         self.hold.resources = self.admission.resources.clone();
         self.hold.admission_digest = digest(&self.admission).unwrap();
     }
+    /// Recommit the complete provider policy and exact descriptor chain for
+    /// semantic-denial tests (no opaque digest-only replacement).
+    pub fn rehash_provider(&mut self) {
+        let d = digest(&self.provider_policy).unwrap();
+        let rev = self.provider_policy.generation;
+        self.snapshot.node_policy_digest = d;
+        self.snapshot.node_policy_rev = rev;
+        self.announcement.node_policy_digest = d;
+        self.announcement.node_policy_rev = rev;
+        self.executor.policy_digest = d;
+        self.authorization.node_policy_digest = d;
+        self.authorization.node_policy_rev = rev;
+        self.admission.placement.node_policy_digest = d;
+        self.admission.placement.node_policy_rev = rev;
+        self.announcement.executors.0[0].descriptor_digest = digest(&self.executor).unwrap();
+        self.rehash();
+    }
     pub fn confirm(&self) -> ConfirmRequest {
         ConfirmRequest {
             correlation: LeaseCorrelation::from_hold(&self.hold).unwrap(),
@@ -188,7 +210,7 @@ impl Fixture {
             confirmed_custody_rev: c.committed_custody_rev,
             dispatch_deadline_ms: self.admission.dispatch_deadline_ms,
             intent_ms: INTENT_MS,
-            runtime_deadline_ms: runtime_deadline(&self.task, &self.admission, INTENT_MS).unwrap(),
+            max_execution_ms: self.admission.duration.max_execution_ms,
         }
     }
     pub fn start(&self, i: &DispatchIntent) -> StartCommand {
@@ -197,7 +219,59 @@ impl Fixture {
             confirmation_digest: i.confirmation_digest,
             intent_digest: digest(i).unwrap(),
             dispatch_deadline_ms: i.dispatch_deadline_ms,
-            runtime_deadline_ms: i.runtime_deadline_ms,
+            max_execution_ms: i.max_execution_ms,
+        }
+    }
+    pub fn signed_start(&self, i: &DispatchIntent) -> SignedControl {
+        self.control(ControlBody::StartCommand(self.start(i)), 73, INTENT_MS, DD)
+    }
+    pub fn barrier(&self, i: &DispatchIntent) -> ExecutionBarrier {
+        ExecutionBarrier {
+            correlation: i.correlation.clone(),
+            confirmation_digest: i.confirmation_digest,
+            intent_digest: digest(i).unwrap(),
+            start_command_digest: digest(&self.signed_start(i)).unwrap(),
+            execution_policy_digest: digest(&self.task.requirement.policy).unwrap(),
+            barrier_ms: BARRIER_MS,
+            runtime_deadline_ms: execution_deadline(BARRIER_MS, i.max_execution_ms).unwrap(),
+            barrier_custody_rev: 3,
+            evidence_digest: d(75),
+        }
+    }
+    pub fn signed_barrier(&self, i: &DispatchIntent) -> SignedControl {
+        self.control(
+            ControlBody::ExecutionBarrier(self.barrier(i)),
+            74,
+            BARRIER_MS,
+            14000,
+        )
+    }
+    pub fn result_commit(&self, i: &DispatchIntent) -> ResultCommit {
+        let mut ctx = context(
+            &self.task.key.domain.0 .0,
+            Purpose::ResultPublication,
+            Audience::DataPlane,
+        );
+        ctx.validity = Validity {
+            issued_ms: ACCEPTED_MS,
+            expires_ms: D,
+        };
+        ResultCommit {
+            context: ctx,
+            commit: TicketId([25; 16]),
+            correlation: i.correlation.clone(),
+            confirmation_digest: i.confirmation_digest,
+            intent_digest: digest(i).unwrap(),
+            start_evidence_digest: digest(&self.signed_barrier(i)).unwrap(),
+            target: digest(&self.result_target).unwrap(),
+            payload: PayloadRef {
+                id: d(71),
+                content: d(72),
+                schema: self.manifest.output.schema.clone(),
+                schema_digest: self.manifest.output.definition,
+                bytes: 8,
+            },
+            staged_digest: d(76),
         }
     }
     pub fn ticket(
@@ -223,11 +297,12 @@ impl Fixture {
                     bytes: 8,
                 },
             ),
+            DataAccess::PublishResult => panic!("not a ticket"),
         };
         let mut ctx = context(&self.task.key.domain.0 .0, purpose, Audience::DataPlane);
         ctx.validity = Validity {
-            issued_ms: INTENT_MS,
-            expires_ms: i.runtime_deadline_ms,
+            issued_ms: ACCEPTED_MS,
+            expires_ms: self.barrier(i).runtime_deadline_ms.unwrap_or(DD).min(DD),
         };
         DataTicket {
             context: ctx,
@@ -235,43 +310,64 @@ impl Fixture {
             correlation: i.correlation.clone(),
             confirmation_digest: digest(c).unwrap(),
             intent_digest: digest(i).unwrap(),
-            runtime_deadline_ms: i.runtime_deadline_ms,
+            start_evidence_digest: Some(digest(&self.signed_barrier(i)).unwrap()),
+            phase: DataPhase::Active,
+            max_execution_ms: i.max_execution_ms,
             access,
             target: digest(target).unwrap(),
             limit_bytes: 64,
             payload,
         }
     }
-    pub fn ticket_inputs<'a>(
+    pub fn read_phase_ticket(
+        &self,
+        c: &NodeConfirmation,
+        i: &DispatchIntent,
+        phase: DataPhase,
+    ) -> DataTicket {
+        let mut t = self.ticket(c, i, DataAccess::Read);
+        t.phase = phase;
+        match phase {
+            DataPhase::PreBarrierRead => {
+                t.start_evidence_digest = None;
+                t.context.validity = Validity {
+                    issued_ms: INTENT_MS,
+                    expires_ms: DD,
+                };
+            }
+            DataPhase::FirstEffectRead => {
+                t.context.validity.issued_ms = BARRIER_MS;
+            }
+            DataPhase::Active => {}
+        }
+        t
+    }
+    pub fn ticket_history<'a>(
         &'a self,
-        r: &'a ConfirmRequest,
-        c: &'a NodeConfirmation,
+        r: &ConfirmRequest,
+        c: &NodeConfirmation,
         i: &'a DispatchIntent,
-        target: &'a DataTarget,
-    ) -> DataTicketInputs<'a> {
-        DataTicketInputs {
-            admission: &self.admission,
-            request: &self.task,
-            grant: &self.grant,
-            profile: &self.profile,
-            manifest: &self.manifest,
-            hold: &self.hold,
-            confirm_request: r,
-            confirmation: c,
+    ) -> TicketHistory<'a> {
+        TicketHistory {
+            fixture: self,
             intent: i,
-            policy: &self.policy,
-            expected_data_service: ServiceId([22; 16]),
-            target_descriptor: target,
-            executor: &self.executor,
-            authorization: &self.authorization,
-            provision: &self.provision,
-            offer: &self.offer,
-            owner_session: self.grant.session,
-            owner_expires_ms: 30000,
-            revocation_freshness: RevocationFreshness {
-                max_staleness_ms: 5000,
+            admission: SignedAdmission {
+                body: self.admission.clone(),
+                signature: sig(),
             },
-            confirmed_through_ms: Some(9900),
+            grant: SignedOwnerGrant {
+                body: self.grant.clone(),
+                signature: sig(),
+            },
+            confirm_request: self.control(ControlBody::ConfirmRequest(r.clone()), 31, NOW, DD),
+            confirmation: self.control(
+                ControlBody::NodeConfirmation(c.clone()),
+                32,
+                c.committed_ms,
+                14000,
+            ),
+            start_command: self.signed_start(i),
+            barrier: self.signed_barrier(i),
         }
     }
     pub fn recovery(
@@ -294,6 +390,7 @@ impl Fixture {
                 correlation: LeaseCorrelation::from_hold(&self.hold).unwrap(),
                 confirmation_digest: c.map(|c| digest(c).unwrap()),
                 intent_digest: i.map(|i| digest(i).unwrap()),
+                start_evidence_digest: i.map(|i| digest(&self.signed_barrier(i)).unwrap()),
                 proof_digest: self.hold.recovery_commitment,
             },
             signature: sig(),
@@ -312,7 +409,8 @@ impl Fixture {
             | ControlRole::NodeConfirmation
             | ControlRole::StopAck
             | ControlRole::Reconcile
-            | ControlRole::NoDispatch => (23, 21),
+            | ControlRole::NoDispatch
+            | ControlRole::ExecutionBarrier => (23, 21),
             _ => (21, 23),
         };
         let mut ctx = ControlContext {
@@ -344,7 +442,88 @@ impl Fixture {
         }
     }
 }
+pub struct TicketHistory<'a> {
+    pub fixture: &'a Fixture,
+    pub intent: &'a DispatchIntent,
+    pub admission: SignedAdmission,
+    pub grant: SignedOwnerGrant,
+    pub confirm_request: SignedControl,
+    pub confirmation: SignedControl,
+    pub start_command: SignedControl,
+    pub barrier: SignedControl,
+}
+impl TicketHistory<'_> {
+    pub fn inputs<'a>(&'a self, target: &'a DataTarget) -> DataTicketInputs<'a> {
+        let f = self.fixture;
+        DataTicketInputs {
+            admission: &self.admission,
+            request: &f.task,
+            grant: &self.grant,
+            profile: &f.profile,
+            manifest: &f.manifest,
+            hold: &f.hold,
+            confirm_request: &self.confirm_request,
+            confirmation: &self.confirmation,
+            intent: self.intent,
+            start_command: &self.start_command,
+            barrier: Some(&self.barrier),
+            phase: DataPhase::Active,
+            first_effect_accepted_ms: Some(ACCEPTED_MS),
+            policy: &f.policy,
+            provider_policy: &f.provider_policy,
+            current_policy: &f.policy,
+            current_scope_horizon_ms: 14900,
+            expected_data_service: ServiceId([22; 16]),
+            target_descriptor: target,
+            executor: &f.executor,
+            authorization: &f.authorization,
+            provision: &f.provision,
+            offer: &f.offer,
+            owner_session: f.grant.session,
+            owner_expires_ms: 30000,
+            revocation_freshness: RevocationFreshness {
+                max_staleness_ms: 5000,
+            },
+            confirmed_through_ms: Some(9900),
+        }
+    }
+    pub fn start_records(&self) -> StartRecords<'_> {
+        StartRecords {
+            hold: &self.fixture.hold,
+            admission: &self.admission.body,
+            task: &self.fixture.task,
+            confirm_request: &self.confirm_request,
+            confirmation: &self.confirmation,
+            intent: self.intent,
+            start_command: &self.start_command,
+        }
+    }
+}
+pub fn acceptance() -> DurationAcceptance {
+    DurationAcceptance {
+        max_execution_ms: None,
+        allow_unbounded: true,
+        max_estimate_ms: None,
+        allow_unknown_estimate: true,
+    }
+}
 pub fn fixture(domain: &str, op: &str) -> Fixture {
+    fixture_with_terms(
+        domain,
+        op,
+        DurationTerms {
+            estimate_ms: Some(1800),
+            max_execution_ms: Some(2000),
+        },
+        true,
+    )
+}
+pub fn fixture_with_terms(
+    domain: &str,
+    op: &str,
+    terms: DurationTerms,
+    profile_time_limit: bool,
+) -> Fixture {
     let operation = q(domain, op);
     let host = HostId([3; 16]);
     let pool = PoolId([4; 16]);
@@ -445,7 +624,7 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
                 .collect(),
         ),
     }]);
-    let snapshot = NodeSnapshot {
+    let mut snapshot = NodeSnapshot {
         host,
         worker,
         grid,
@@ -501,6 +680,13 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
         schema_digest: output.definition,
         scope_descriptor: d(55),
     };
+    let result_target = DataTarget {
+        service: ServiceId([22; 16]),
+        access: DataAccess::PublishResult,
+        schema: output.schema.clone(),
+        schema_digest: output.definition,
+        scope_descriptor: d(57),
+    };
     let permissions = List(vec![
         Permission {
             kind: PermissionKind::DataRead,
@@ -525,6 +711,7 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
         ]
         .into_iter()
         .enumerate()
+        .filter(|(_, kind)| profile_time_limit || *kind != GuaranteeKind::TimeLimit)
         .map(|(i, kind)| GuaranteeRef {
             kind,
             scheme: d(80 + i as u8),
@@ -588,7 +775,28 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
         guarantees: manifest.guarantees.clone(),
     };
     let profile_ref = profile.reference().unwrap();
-    let executor = ExecutorDescriptor {
+    let provider_policy = ProviderPolicy {
+        host,
+        provider_authority: AuthorityId([25; 16]),
+        generation: 1,
+        base_policy_digest: d(33),
+        rules: List(vec![ProviderRule {
+            operation: operation.clone(),
+            module: manifest.module.clone(),
+            profile: profile_ref.clone(),
+            executor: executor_id,
+            bounds: bounds(),
+            permissions: permissions.clone(),
+            required_guarantees: List(vec![]),
+            duration: acceptance(),
+            continuation: List(vec![
+                ContinuationMode::OriginalProcessOnly,
+                ContinuationMode::StopOnAuthorityLoss,
+            ]),
+        }]),
+    };
+    snapshot.node_policy_digest = digest(&provider_policy).unwrap();
+    let mut executor = ExecutorDescriptor {
         host,
         executor: executor_id,
         registration_rev: 1,
@@ -612,6 +820,15 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
         policy_digest: snapshot.node_policy_digest,
         validity: window(),
     };
+    if !profile_time_limit {
+        executor.guarantees.0.push(GuaranteeEvidence {
+            kind: GuaranteeKind::TimeLimit,
+            scheme: d(84),
+            evidence: d(61),
+            validity: window(),
+        });
+        executor.guarantees.0.sort_by_key(|g| g.kind);
+    }
     let provision = ProvisionPlan {
         host,
         executor: executor_id,
@@ -657,11 +874,13 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
                 bytes: 7,
             }]),
             parameters: None,
-            window: window(),
+            result_target: Some(result_target.clone()),
+            start_window: window(),
             policy: ExecutionPolicy {
                 retry: RetryPolicy::Never,
                 payment: PaymentPolicy::FreeOnly,
-                max_runtime_ms: 2000,
+                duration: terms.clone(),
+                continuation: ContinuationMode::OriginalProcessOnly,
             },
         },
     };
@@ -681,6 +900,7 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
                 (Purpose::Recovery, Audience::Grid),
                 (Purpose::DataAccess, Audience::DataPlane),
                 (Purpose::StageWrite, Audience::DataPlane),
+                (Purpose::ResultPublication, Audience::DataPlane),
             ]
             .into_iter()
             .map(|(purpose, audience)| {
@@ -696,7 +916,15 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
             })
             .collect(),
         ),
-        execution: task.requirement.policy.clone(),
+        execution: ExecutionAcceptance {
+            retry: RetryPolicy::Never,
+            payment: PaymentPolicy::FreeOnly,
+            duration: acceptance(),
+            continuation: List(vec![
+                ContinuationMode::OriginalProcessOnly,
+                ContinuationMode::StopOnAuthorityLoss,
+            ]),
+        },
         freshness: FreshnessPolicy {
             report_ttl_ms: 20000,
             heartbeat_ttl_ms: 10000,
@@ -732,6 +960,10 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
             },
         ]),
         bounds: bounds(),
+        time_limit: terms.max_execution_ms.map(|_| GuaranteeRef {
+            kind: GuaranteeKind::TimeLimit,
+            scheme: d(84),
+        }),
         validity: window(),
     };
     let challenge = RegistrationChallenge {
@@ -829,6 +1061,8 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
     let offer = Offer {
         profile: profile_ref.clone(),
         operation: operation.clone(),
+        duration: terms.clone(),
+        continuation: task.requirement.policy.continuation,
         capabilities: profile.capabilities.clone(),
         resources: bounds(),
         placement: placement.clone(),
@@ -850,6 +1084,8 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
         requirement_digest: task.semantic_digest().unwrap(),
         profile: profile_ref,
         operation,
+        duration: terms,
+        continuation: task.requirement.policy.continuation,
         capabilities: profile.capabilities.clone(),
         placement: placement.clone(),
         resources: claim.clone(),
@@ -882,6 +1118,7 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
         observation,
         inventory,
         policy,
+        provider_policy,
         grant,
         admission,
         hold,
@@ -894,6 +1131,7 @@ pub fn fixture(domain: &str, op: &str) -> Fixture {
         grid_charges,
         read_target,
         stage_target,
+        result_target,
     }
 }
 pub fn roundtrip<T: Canonical + core::fmt::Debug + PartialEq>(v: &T) {
@@ -938,10 +1176,11 @@ pub fn check(f: &Fixture) {
     ] {
         let t = f.ticket(&c, &i, access);
         roundtrip(&t);
-        t.bind(&f.ticket_inputs(&r, &c, &i, target), 10100).unwrap();
+        t.bind(&f.ticket_history(&r, &c, &i).inputs(target), 10100)
+            .unwrap();
     }
 }
-pub const VECTOR_COUNT: usize = 40;
+pub const VECTOR_COUNT: usize = 68;
 pub fn fixture_vectors() -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     for (domain, op) in [("ai", "chat"), ("compute", "sha256")] {
@@ -950,9 +1189,59 @@ pub fn fixture_vectors() -> Vec<Vec<u8>> {
         let r = f.confirm();
         let c = f.confirmed();
         let i = f.intent(&c);
-        let s = f.start(&i);
-        let signed = f.control(ControlBody::StartCommand(s), 73, INTENT_MS, D);
+        let signed = f.signed_start(&i);
+        let barrier = f.signed_barrier(&i);
         let recovery = f.recovery(None, None);
+        let active_recovery = f.recovery(Some(&c), Some(&i));
+        let evidence = Some(digest(&barrier).unwrap());
+        let ack = TerminalAck {
+            correlation: i.correlation.clone(),
+            confirmation_digest: i.confirmation_digest,
+            intent_digest: digest(&i).unwrap(),
+            start_evidence_digest: evidence,
+            terminal: TerminalState::Completed,
+            evidence: EvidenceKind::OriginalProcessStopped,
+            evidence_digest: d(20),
+            result: Some(d(21)),
+            stopped_custody_rev: 4,
+            stopped_ms: 12100,
+        };
+        let ack_signed = f.control(ControlBody::TerminalAck(ack.clone()), 33, 12100, 14000);
+        let receipt = SettlementReceipt {
+            correlation: i.correlation.clone(),
+            confirmation_digest: Some(i.confirmation_digest),
+            intent_digest: Some(digest(&i).unwrap()),
+            start_evidence_digest: evidence,
+            receipt: ReceiptId([23; 16]),
+            proof_digest: digest(&ack_signed).unwrap(),
+            evidence_digest: ack.evidence_digest,
+            evidence: ack.evidence,
+            stopped_custody_rev: 4,
+            settled_ms: 12101,
+        };
+        let recovered = Reconciliation {
+            correlation: i.correlation.clone(),
+            confirmation_digest: i.confirmation_digest,
+            intent_digest: Some(digest(&i).unwrap()),
+            start_evidence_digest: evidence,
+            recovery_binding_digest: digest(&active_recovery).unwrap(),
+            recovery_commitment: f.hold.recovery_commitment,
+            evidence: EvidenceKind::RecoveredStopped,
+            evidence_digest: d(22),
+            stopped_custody_rev: 4,
+            stopped_ms: 15100,
+        };
+        let no_effect = NoDispatchProof {
+            correlation: i.correlation.clone(),
+            confirmation_digest: Some(i.confirmation_digest),
+            rejection_digest: None,
+            intent_digest: Some(digest(&i).unwrap()),
+            start_evidence_digest: evidence,
+            evidence: EvidenceKind::NeverEffected,
+            evidence_digest: d(24),
+            stopped_custody_rev: 4,
+            stopped_ms: 15100,
+        };
         let fence = RecoveryFenceRequest {
             correlation: r.correlation.clone(),
             confirm_request_digest: digest(&r).unwrap(),
@@ -979,6 +1268,24 @@ pub fn fixture_vectors() -> Vec<Vec<u8>> {
             encode(&signed.message).unwrap(),
             control_signing_bytes(&signed.message).unwrap(),
             encode(&signed).unwrap(),
+            encode(&f.provider_policy).unwrap(),
+            encode(&f.barrier(&i)).unwrap(),
+            encode(&barrier).unwrap(),
+            encode(&SignedResultCommit {
+                body: f.result_commit(&i),
+                signature: sig(),
+            })
+            .unwrap(),
+            encode(&f.task.requirement.policy).unwrap(),
+            encode(&f.policy).unwrap(),
+            encode(&f.read_phase_ticket(&c, &i, DataPhase::PreBarrierRead)).unwrap(),
+            encode(&f.read_phase_ticket(&c, &i, DataPhase::FirstEffectRead)).unwrap(),
+            encode(&f.result_commit(&i)).unwrap(),
+            encode(&active_recovery).unwrap(),
+            encode(&ack).unwrap(),
+            encode(&recovered).unwrap(),
+            encode(&no_effect).unwrap(),
+            encode(&receipt).unwrap(),
         ]);
     }
     assert_eq!(frames.len(), VECTOR_COUNT);
@@ -990,7 +1297,7 @@ pub fn fixture_hashes() -> Vec<Digest> {
         .map(|b| Digest(Sha256::digest(b).into()))
         .collect()
 }
-pub const NEGATIVE_COUNT: usize = 16;
+pub const NEGATIVE_COUNT: usize = 30;
 pub fn negative_canon_cases() -> [bool; NEGATIVE_COUNT] {
     let mut passed = [false; NEGATIVE_COUNT];
     for (i, (domain, op)) in [("ai", "chat"), ("compute", "sha256")]
@@ -999,7 +1306,7 @@ pub fn negative_canon_cases() -> [bool; NEGATIVE_COUNT] {
     {
         let f = fixture(domain, op);
         let task = encode(&f.task).unwrap();
-        let base = i * 8;
+        let base = i * 15;
         let mut wire = task.clone();
         wire[5] = 1;
         passed[base] = decode::<TaskRequest>(&wire) == Err(Error::Header);
@@ -1031,6 +1338,37 @@ pub fn negative_canon_cases() -> [bool; NEGATIVE_COUNT] {
         .unwrap();
         wire[9] = 255;
         passed[base + 7] = decode::<ResourceAmount>(&wire) == Err(Error::Invalid);
+        let mut old = encode(&f.task).unwrap();
+        old[5] = 2;
+        passed[base + 8] = decode::<TaskRequest>(&old) == Err(Error::Header);
+        let policy = encode(&f.provider_policy).unwrap();
+        let n = policy.len();
+        let mut wire = policy.clone();
+        wire[n - 7] = 2;
+        passed[base + 9] = decode::<ProviderPolicy>(&wire) == Err(Error::Invalid);
+        wire = policy.clone();
+        wire[n - 8] = 2;
+        passed[base + 10] = decode::<ProviderPolicy>(&wire) == Err(Error::Invalid);
+        wire = policy;
+        wire[n - 1] = 1;
+        passed[base + 11] = decode::<ProviderPolicy>(&wire) == Err(Error::Order);
+        let mut execution = encode(&f.task.requirement.policy).unwrap();
+        *execution.last_mut().unwrap() = 0;
+        passed[base + 12] = decode::<ExecutionPolicy>(&execution) == Err(Error::Invalid);
+        let c = f.confirmed();
+        let i = f.intent(&c);
+        let t = f.ticket(&c, &i, DataAccess::Read);
+        let offset = 9
+            + (encode(&t.context).unwrap().len() - 9)
+            + 16
+            + (encode(&t.correlation).unwrap().len() - 9)
+            + 64
+            + 33;
+        let mut wire = encode(&t).unwrap();
+        wire[offset] = 0;
+        passed[base + 13] = decode::<DataTicket>(&wire) == Err(Error::Invalid);
+        wire[offset] = 1;
+        passed[base + 14] = decode::<DataTicket>(&wire).is_err();
     }
     passed
 }
