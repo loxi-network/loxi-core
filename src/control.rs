@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 enumeration!(ControlRole{
     RegistrationChallenge=1,NodeReport=2,ExecutionAuthorization=3,GridObservation=4,ConfirmRequest=5,NodeConfirmation=6,
-    StartCommand=7,CancelCommand=8,StopAck=9,Reconcile=10,NoDispatch=11,SettlementReceipt=12,RecoveryFenceRequest=13
+    StartCommand=7,CancelCommand=8,StopAck=9,Reconcile=10,NoDispatch=11,SettlementReceipt=12,RecoveryFenceRequest=13,ExecutionBarrier=14
 });
 nested!(ControlContext,{role:ControlRole,issuer:AuthorityId,key:KeyId,algorithm:SignatureAlgorithm,grid:ServiceId,authority_epoch:u64,
     host:HostId,sender:ServiceId,recipient:ServiceId,nonce:Digest,validity:Validity},|v:&ControlContext|{
@@ -29,6 +29,7 @@ pub enum ControlBody {
     NoDispatchProof(NoDispatchProof),
     SettlementReceipt(SettlementReceipt),
     RecoveryFenceRequest(RecoveryFenceRequest),
+    ExecutionBarrier(ExecutionBarrier),
 }
 macro_rules! control_bodies {
     ($($variant:ident:$role:ident:$ty:ty),+ $(,)?) => {
@@ -46,7 +47,7 @@ control_bodies!(
     ExecutionAuthorization:ExecutionAuthorization:ExecutionAuthorization,GridObservation:GridObservation:GridObservation,
     ConfirmRequest:ConfirmRequest:ConfirmRequest,NodeConfirmation:NodeConfirmation:NodeConfirmation,StartCommand:StartCommand:StartCommand,
     CancelCommand:CancelCommand:CancelCommand,TerminalAck:StopAck:TerminalAck,Reconciliation:Reconcile:Reconciliation,
-    NoDispatchProof:NoDispatch:NoDispatchProof,SettlementReceipt:SettlementReceipt:SettlementReceipt,RecoveryFenceRequest:RecoveryFenceRequest:RecoveryFenceRequest
+    NoDispatchProof:NoDispatch:NoDispatchProof,SettlementReceipt:SettlementReceipt:SettlementReceipt,RecoveryFenceRequest:RecoveryFenceRequest:RecoveryFenceRequest,ExecutionBarrier:ExecutionBarrier:ExecutionBarrier
 );
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlMessage {
@@ -94,10 +95,7 @@ impl ControlMessage {
             }
             ControlBody::StartCommand(v) => {
                 correlation(&v.correlation)?;
-                check(
-                    c.validity.expires_ms <= v.runtime_deadline_ms
-                        && c.validity.expires_ms <= v.dispatch_deadline_ms,
-                )
+                check(c.validity.expires_ms <= v.dispatch_deadline_ms)
             }
             ControlBody::CancelCommand(v) => correlation(&v.correlation),
             ControlBody::TerminalAck(v) => {
@@ -117,6 +115,10 @@ impl ControlMessage {
                 check(v.settled_ms <= c.validity.issued_ms)
             }
             ControlBody::RecoveryFenceRequest(v) => correlation(&v.correlation),
+            ControlBody::ExecutionBarrier(v) => {
+                correlation(&v.correlation)?;
+                check(v.barrier_ms <= c.validity.issued_ms)
+            }
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -146,7 +148,7 @@ record!(SignedControl,71,{message:ControlMessage,signature:Signature},|v:&Signed
 pub fn control_signing_bytes(m: &ControlMessage) -> Result<Vec<u8>> {
     let bytes = encode(m)?;
     let len = u32::try_from(bytes.len()).map_err(|_| Error::Limit)?;
-    let prefix = b"LOXI-GRID-CONTROL\0\x02";
+    let prefix = b"LOXI-GRID-CONTROL\0\x03";
     let total = prefix
         .len()
         .checked_add(1 + 16 + 8 + 4)

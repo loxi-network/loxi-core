@@ -3,7 +3,7 @@ use alloc::{string::String, vec::Vec};
 use sha2::{Digest as _, Sha256};
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
-const HEADER: &[u8; 7] = b"LOXI\0\x02\x01";
+const HEADER: &[u8; 7] = b"LOXI\0\x03\x01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -96,6 +96,18 @@ macro_rules! integer {
     )+};
 }
 integer!(u8, u16, u32, u64);
+impl Field for bool {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        u8::from(*self).write(w)
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        match u8::read(r)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
 impl<const N: usize> Field for [u8; N] {
     fn write(&self, w: &mut Writer) -> Result<()> {
         w.put(self)

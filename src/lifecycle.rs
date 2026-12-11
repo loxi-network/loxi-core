@@ -3,7 +3,7 @@ use crate::*;
 
 enumeration!(TaskState{Accepted=1,Pending=2,Confirmed=3,DispatchIntent=4,Dispatched=5,CancelRequested=6,Unknown=7,Completed=8,Partial=9,Failed=10,Cancelled=11});
 enumeration!(TerminalState{Completed=1,Partial=2,Failed=3,Cancelled=4});
-enumeration!(EvidenceKind{NeverEnqueued=1,OriginalProcessStopped=2,RecoveredStopped=3});
+enumeration!(EvidenceKind{NeverEnqueued=1,OriginalProcessStopped=2,RecoveredStopped=3,NeverEffected=4});
 enumeration!(IdempotencyDecision{New=1,Existing=2,Conflict=3});
 nested!(LeaseKey,{grid:ServiceId,authority_epoch:u64,lease:LeaseId},|v:&LeaseKey|positive(v.authority_epoch));
 record!(JournalEntry,30,{key:IdempotencyKey,semantic_digest:Digest,state:TaskState,lease:Option<LeaseKey>,revision:u64},|v:&JournalEntry|{
@@ -157,36 +157,18 @@ impl NodeConfirmation {
         }
     }
 }
-/// The only runtime deadline derivation, from the original durable intent time,
-/// never a delayed start or new clock window.
-pub fn runtime_deadline(
-    request: &TaskRequest,
-    admission: &Admission,
-    intent_ms: u64,
-) -> Result<u64> {
-    request.validate()?;
-    admission.validate()?;
-    check(
-        request.key == admission.key
-            && request.semantic_digest()? == admission.requirement_digest
-            && request.requirement.profile == admission.profile
-            && request.requirement.operation == admission.operation,
-    )?;
-    request.requirement.window.live(intent_ms, 0)?;
-    admission.context.validity.live(intent_ms, 0)?;
-    let d = intent_ms
-        .checked_add(request.requirement.policy.max_runtime_ms)
-        .ok_or(Error::Overflow)?
-        .min(request.requirement.window.expires_ms)
-        .min(admission.dispatch_deadline_ms);
-    if d <= intent_ms {
-        return Err(Error::Invalid);
-    }
-    Ok(d)
+/// Conservative agreed cap begins at the durable Node barrier, not intent.
+pub fn execution_deadline(barrier_ms: u64, cap: Option<u64>) -> Result<Option<u64>> {
+    positive(barrier_ms)?;
+    cap.map(|m| {
+        positive(m)?;
+        barrier_ms.checked_add(m).ok_or(Error::Overflow)
+    })
+    .transpose()
 }
-record!(DispatchIntent,32,{correlation:LeaseCorrelation,confirmation_digest:Digest,confirmed_custody_rev:u64,dispatch_deadline_ms:u64,intent_ms:u64,runtime_deadline_ms:u64},|v:&DispatchIntent|{
+record!(DispatchIntent,32,{correlation:LeaseCorrelation,confirmation_digest:Digest,confirmed_custody_rev:u64,dispatch_deadline_ms:u64,intent_ms:u64,max_execution_ms:Option<u64>},|v:&DispatchIntent|{
     positive(v.confirmed_custody_rev)?;positive(v.intent_ms)?;
-    check(v.runtime_deadline_ms>v.intent_ms && v.runtime_deadline_ms<=v.dispatch_deadline_ms)
+    check(v.intent_ms<v.dispatch_deadline_ms&&v.max_execution_ms!=Some(0))
 });
 impl DispatchIntent {
     pub fn bind(
@@ -198,7 +180,10 @@ impl DispatchIntent {
         confirmation: &NodeConfirmation,
     ) -> Result<()> {
         self.validate()?;
+        task.validate()?;
         confirmation.bind(request, h, a, None)?;
+        task.requirement.start_window.live(self.intent_ms, 0)?;
+        a.context.validity.live(self.intent_ms, 0)?;
         check(
             confirmation.outcome == ConfirmationOutcomeKind::Confirmed
                 && self.correlation == request.correlation
@@ -206,23 +191,43 @@ impl DispatchIntent {
                 && self.confirmed_custody_rev == confirmation.committed_custody_rev
                 && self.dispatch_deadline_ms == a.dispatch_deadline_ms
                 && self.intent_ms >= confirmation.committed_ms
-                && self.runtime_deadline_ms == runtime_deadline(task, a, self.intent_ms)?,
+                && task.key == a.key
+                && task.semantic_digest()? == a.requirement_digest
+                && task.requirement.profile == a.profile
+                && task.requirement.operation == a.operation
+                && task.requirement.policy.duration == a.duration
+                && task.requirement.policy.continuation == a.continuation
+                && self.max_execution_ms == a.duration.max_execution_ms,
         )
     }
-    pub fn live(&self, now: u64) -> Result<()> {
+    /// Check the original owner credential at the original intent, not at a
+    /// later recovery/data verification instant. No signature authentication.
+    pub fn bind_grant(&self, admission: &Admission, grant: &SignedOwnerGrant) -> Result<()> {
         self.validate()?;
-        if now < self.intent_ms
-            || now >= self.runtime_deadline_ms
-            || now >= self.dispatch_deadline_ms
-        {
-            return Err(Error::Invalid);
-        }
-        Ok(())
+        admission.validate()?;
+        grant.validate()?;
+        let g = &grant.body;
+        check(
+            self.correlation.key == admission.key
+                && self.correlation.admission_digest == digest(admission)?
+                && self.correlation.grant == admission.grant
+                && g.key == admission.key
+                && g.grant == admission.grant
+                && digest(g)? == admission.grant_digest
+                && g.requirement_digest == admission.requirement_digest
+                && g.context.issuer == admission.context.issuer
+                && g.context.audience_id == admission.context.audience_id
+                && self.dispatch_deadline_ms == admission.dispatch_deadline_ms
+                && self.dispatch_deadline_ms <= g.context.validity.expires_ms,
+        )?;
+        g.context.validity.live(self.intent_ms, 0)
+    }
+    pub fn live_start(&self, now: u64) -> Result<()> {
+        self.validate()?;
+        check(now >= self.intent_ms && now < self.dispatch_deadline_ms)
     }
 }
-record!(StartCommand,63,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Digest,dispatch_deadline_ms:u64,runtime_deadline_ms:u64},|v:&StartCommand|{
-    positive(v.runtime_deadline_ms)?;check(v.runtime_deadline_ms<=v.dispatch_deadline_ms)
-});
+record!(StartCommand,63,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Digest,dispatch_deadline_ms:u64,max_execution_ms:Option<u64>},|v:&StartCommand|{positive(v.dispatch_deadline_ms)?;check(v.max_execution_ms!=Some(0))});
 impl StartCommand {
     pub fn bind(
         &self,
@@ -240,15 +245,101 @@ impl StartCommand {
                 && self.confirmation_digest == i.confirmation_digest
                 && self.intent_digest == digest(i)?
                 && self.dispatch_deadline_ms == i.dispatch_deadline_ms
-                && self.runtime_deadline_ms == i.runtime_deadline_ms,
+                && self.max_execution_ms == i.max_execution_ms,
         )
     }
-    pub fn live(&self, now: u64) -> Result<()> {
+    pub fn live_start(&self, now: u64) -> Result<()> {
         self.validate()?;
-        if now >= self.runtime_deadline_ms || now >= self.dispatch_deadline_ms {
-            return Err(Error::Invalid);
-        }
-        Ok(())
+        check(now < self.dispatch_deadline_ms)
+    }
+}
+/// Exact original signed messages; this checks history, not current authority.
+pub struct StartRecords<'a> {
+    pub hold: &'a Hold,
+    pub admission: &'a Admission,
+    pub task: &'a TaskRequest,
+    pub confirm_request: &'a SignedControl,
+    pub confirmation: &'a SignedControl,
+    pub intent: &'a DispatchIntent,
+    pub start_command: &'a SignedControl,
+}
+impl StartRecords<'_> {
+    pub fn bind(&self) -> Result<()> {
+        self.confirm_request.validate()?;
+        self.confirmation.validate()?;
+        self.start_command.validate()?;
+        let ControlBody::ConfirmRequest(r) = &self.confirm_request.message.body else {
+            return Err(Error::Binding);
+        };
+        let ControlBody::NodeConfirmation(c) = &self.confirmation.message.body else {
+            return Err(Error::Binding);
+        };
+        let ControlBody::StartCommand(s) = &self.start_command.message.body else {
+            return Err(Error::Binding);
+        };
+        s.bind(self.hold, self.admission, self.task, r, c, self.intent)?;
+        self.confirm_request
+            .message
+            .context
+            .validity
+            .live(c.committed_ms, 0)?;
+        let v = &self.start_command.message.context.validity;
+        check(
+            v.issued_ms >= self.intent.intent_ms
+                && v.expires_ms <= self.intent.dispatch_deadline_ms
+                && self.confirmation.message.context.validity.issued_ms <= self.intent.intent_ms,
+        )
+    }
+}
+record!(ExecutionBarrier,76,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Digest,start_command_digest:Digest,execution_policy_digest:Digest,barrier_ms:u64,runtime_deadline_ms:Option<u64>,barrier_custody_rev:u64,evidence_digest:Digest},|v:&ExecutionBarrier|{
+    positive(v.barrier_ms)?;positive(v.barrier_custody_rev)?;check(v.evidence_digest.0!=[0;32]&&v.runtime_deadline_ms.is_none_or(|d|d>v.barrier_ms))
+});
+impl ExecutionBarrier {
+    pub fn bind(&self, original: &StartRecords<'_>, now: u64) -> Result<()> {
+        self.validate()?;
+        original.bind()?;
+        let i = original.intent;
+        i.live_start(self.barrier_ms)?;
+        original
+            .start_command
+            .message
+            .context
+            .validity
+            .live(self.barrier_ms, 0)?;
+        original
+            .task
+            .requirement
+            .start_window
+            .live(self.barrier_ms, 0)?;
+        original
+            .admission
+            .context
+            .validity
+            .live(self.barrier_ms, 0)?;
+        check(
+            self.correlation == i.correlation
+                && self.confirmation_digest == i.confirmation_digest
+                && self.intent_digest == digest(i)?
+                && self.start_command_digest == digest(original.start_command)?
+                && self.execution_policy_digest == digest(&original.task.requirement.policy)?
+                && self.barrier_ms <= now
+                && self.barrier_custody_rev > i.confirmed_custody_rev
+                && self.runtime_deadline_ms
+                    == execution_deadline(self.barrier_ms, i.max_execution_ms)?,
+        )
+    }
+    pub fn bind_signed<'a>(
+        signed: &'a SignedControl,
+        original: &StartRecords<'_>,
+        now: u64,
+    ) -> Result<&'a Self> {
+        signed.validate()?;
+        let ControlBody::ExecutionBarrier(b) = &signed.message.body else {
+            return Err(Error::Binding);
+        };
+        check(signed.message.context.validity.issued_ms <= now)?;
+        b.bind(original, now)?;
+        Ok(b)
     }
 }
 record!(CancelCommand,64,{correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,intent_digest:Option<Digest>,request:RequestId},|v:&CancelCommand|{
@@ -301,6 +392,7 @@ impl RecoveryFenceRequest {
                 && r.body.correlation == corr
                 && r.body.confirmation_digest.is_none()
                 && r.body.intent_digest.is_none()
+                && r.body.start_evidence_digest.is_none()
                 && r.body.proof_digest == h.recovery_commitment,
         )
     }
@@ -315,32 +407,34 @@ impl RecoveryFenceRequest {
     ) -> Result<()> {
         request.bind(h, a)?;
         self.bind_original(h, request, r)?;
-        r.body.bind(h, None, None, policy, now)
+        r.body.bind(h, None, None, None, None, policy, now)
     }
 }
-record!(TerminalAck,34,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Digest,terminal:TerminalState,evidence:EvidenceKind,
+record!(TerminalAck,34,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Digest,start_evidence_digest:Option<Digest>,terminal:TerminalState,evidence:EvidenceKind,
     evidence_digest:Digest,result:Option<Digest>,stopped_custody_rev:u64,stopped_ms:u64},|v:&TerminalAck|{
     positive(v.stopped_custody_rev)?;positive(v.stopped_ms)?;
-    check(v.evidence==EvidenceKind::OriginalProcessStopped && matches!(v.terminal,TerminalState::Completed|TerminalState::Partial)==v.result.is_some())
+    check(v.start_evidence_digest.is_some() && v.evidence==EvidenceKind::OriginalProcessStopped && matches!(v.terminal,TerminalState::Completed|TerminalState::Partial)==v.result.is_some())
 });
-record!(Reconciliation,35,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Option<Digest>,recovery_binding_digest:Digest,recovery_commitment:Digest,
+record!(Reconciliation,35,{correlation:LeaseCorrelation,confirmation_digest:Digest,intent_digest:Option<Digest>,start_evidence_digest:Option<Digest>,recovery_binding_digest:Digest,recovery_commitment:Digest,
     evidence:EvidenceKind,evidence_digest:Digest,stopped_custody_rev:u64,stopped_ms:u64},|v:&Reconciliation|{
     positive(v.stopped_custody_rev)?;positive(v.stopped_ms)?;
-    check(v.evidence==EvidenceKind::RecoveredStopped && v.recovery_commitment==v.correlation.recovery_commitment)
+    check(v.start_evidence_digest.is_some()&&v.intent_digest.is_some()&&v.evidence==EvidenceKind::RecoveredStopped && v.recovery_commitment==v.correlation.recovery_commitment)
 });
-record!(NoDispatchProof,36,{correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,rejection_digest:Option<Digest>,intent_digest:Option<Digest>,
+record!(NoDispatchProof,36,{correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,rejection_digest:Option<Digest>,intent_digest:Option<Digest>,start_evidence_digest:Option<Digest>,
     evidence:EvidenceKind,evidence_digest:Digest,stopped_custody_rev:u64,stopped_ms:u64},|v:&NoDispatchProof|{
     positive(v.stopped_custody_rev)?;positive(v.stopped_ms)?;
-    check(v.evidence==EvidenceKind::NeverEnqueued && v.confirmation_digest.is_some()!=v.rejection_digest.is_some()
-        && (v.confirmation_digest.is_some()||v.intent_digest.is_none()))
+    check(match v.evidence {
+        EvidenceKind::NeverEnqueued=>v.start_evidence_digest.is_none()&&v.confirmation_digest.is_some()!=v.rejection_digest.is_some()&&(v.confirmation_digest.is_some()||v.intent_digest.is_none()),
+        EvidenceKind::NeverEffected=>v.start_evidence_digest.is_some()&&v.confirmation_digest.is_some()&&v.intent_digest.is_some()&&v.rejection_digest.is_none(),
+        _=>false
+    })
 });
-record!(SettlementReceipt,37,{correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,intent_digest:Option<Digest>,receipt:ReceiptId,proof_digest:Digest,
+record!(SettlementReceipt,37,{correlation:LeaseCorrelation,confirmation_digest:Option<Digest>,intent_digest:Option<Digest>,start_evidence_digest:Option<Digest>,receipt:ReceiptId,proof_digest:Digest,
     evidence_digest:Digest,evidence:EvidenceKind,stopped_custody_rev:u64,settled_ms:u64},|v:&SettlementReceipt|{
     positive(v.stopped_custody_rev)?;positive(v.settled_ms)?;
     check(match v.evidence{
-        EvidenceKind::OriginalProcessStopped=>v.confirmation_digest.is_some() && v.intent_digest.is_some(),
-        EvidenceKind::RecoveredStopped=>v.confirmation_digest.is_some(),
-        EvidenceKind::NeverEnqueued=>v.confirmation_digest.is_some() || v.intent_digest.is_none()
+        EvidenceKind::OriginalProcessStopped|EvidenceKind::RecoveredStopped|EvidenceKind::NeverEffected=>v.confirmation_digest.is_some()&&v.intent_digest.is_some()&&v.start_evidence_digest.is_some(),
+        EvidenceKind::NeverEnqueued=>v.start_evidence_digest.is_none()&&(v.confirmation_digest.is_some()||v.intent_digest.is_none())
     })
 });
 /// Original records supplied by the actual journal and authenticated by the
@@ -351,6 +445,8 @@ pub struct ReleaseRecords<'a> {
     pub confirm_request: &'a SignedControl,
     pub confirmation: Option<&'a SignedControl>,
     pub intent: Option<&'a DispatchIntent>,
+    pub start_command: Option<&'a SignedControl>,
+    pub start_evidence: Option<&'a SignedControl>,
     pub recovery: Option<&'a SignedRecoveryBinding>,
     pub recovery_fence: Option<&'a SignedControl>,
 }
@@ -366,6 +462,7 @@ struct ProofFields<'a> {
     correlation: &'a LeaseCorrelation,
     confirmation: Option<Digest>,
     intent: Option<Digest>,
+    start_evidence: Option<Digest>,
     evidence: EvidenceKind,
     evidence_digest: Digest,
     rev: u64,
@@ -384,6 +481,7 @@ impl ReleaseProof {
                 correlation: &p.correlation,
                 confirmation: Some(p.confirmation_digest),
                 intent: Some(p.intent_digest),
+                start_evidence: p.start_evidence_digest,
                 evidence: p.evidence,
                 evidence_digest: p.evidence_digest,
                 rev: p.stopped_custody_rev,
@@ -393,6 +491,7 @@ impl ReleaseProof {
                 correlation: &p.correlation,
                 confirmation: Some(p.confirmation_digest),
                 intent: p.intent_digest,
+                start_evidence: p.start_evidence_digest,
                 evidence: p.evidence,
                 evidence_digest: p.evidence_digest,
                 rev: p.stopped_custody_rev,
@@ -402,6 +501,7 @@ impl ReleaseProof {
                 correlation: &p.correlation,
                 confirmation: p.confirmation_digest,
                 intent: p.intent_digest,
+                start_evidence: p.start_evidence_digest,
                 evidence: p.evidence,
                 evidence_digest: p.evidence_digest,
                 rev: p.stopped_custody_rev,
@@ -420,6 +520,28 @@ impl ReleaseProof {
     pub fn evidence(&self) -> Result<(EvidenceKind, Digest)> {
         let f = self.fields()?;
         Ok((f.evidence, f.evidence_digest))
+    }
+    /// A recovery-assisted release must match the exact fresh signed binding.
+    /// Absence of a barrier digest is not a wildcard for a known barrier.
+    fn bind_recovery(
+        &self,
+        h: &Hold,
+        f: &ProofFields<'_>,
+        recovery: &SignedRecoveryBinding,
+    ) -> Result<()> {
+        recovery.validate()?;
+        recovery
+            .body
+            .context
+            .validity
+            .live(self.signed().message.context.validity.issued_ms, 0)?;
+        check(
+            recovery.body.correlation == *f.correlation
+                && recovery.body.confirmation_digest == f.confirmation
+                && recovery.body.intent_digest == f.intent
+                && recovery.body.start_evidence_digest == f.start_evidence
+                && recovery.body.proof_digest == h.recovery_commitment,
+        )
     }
     pub fn matches_hold(&self, h: &Hold, r: &ReleaseRecords<'_>) -> Result<()> {
         let f = self.fields()?;
@@ -462,9 +584,31 @@ impl ReleaseProof {
                 .validity
                 .live(c.committed_ms, 0)?
         }
-        if let Some(i) = r.intent {
-            i.bind(h, r.admission, r.task, request, c)?;
+        match (r.intent, r.start_command, r.start_evidence) {
+            (Some(i), Some(s), b) => {
+                let original = StartRecords {
+                    hold: h,
+                    admission: r.admission,
+                    task: r.task,
+                    confirm_request: r.confirm_request,
+                    confirmation: signed_confirmation,
+                    intent: i,
+                    start_command: s,
+                };
+                original.bind()?;
+                if let Some(signed) = b {
+                    let barrier = ExecutionBarrier::bind_signed(
+                        signed,
+                        &original,
+                        self.signed().message.context.validity.issued_ms,
+                    )?;
+                    check(f.ms >= barrier.barrier_ms && f.rev > barrier.barrier_custody_rev)?;
+                }
+            }
+            (None, None, None) => {}
+            _ => return Err(Error::Binding),
         }
+        check(f.start_evidence == r.start_evidence.map(digest).transpose()?)?;
         check(
             f.intent == r.intent.map(digest).transpose()?
                 && f.ms >= c.committed_ms
@@ -478,28 +622,24 @@ impl ReleaseProof {
             ),
             (ControlBody::Reconciliation(p), ConfirmationOutcomeKind::Confirmed) => {
                 let recovery = r.recovery.ok_or(Error::Binding)?;
-                recovery.validate()?;
-                recovery
-                    .body
-                    .context
-                    .validity
-                    .live(self.signed().message.context.validity.issued_ms, 0)?;
+                self.bind_recovery(h, &f, recovery)?;
                 check(
                     f.confirmation == Some(digest(c)?)
                         && f.rev > c.committed_custody_rev
                         && p.recovery_binding_digest == digest(recovery)?
-                        && p.recovery_commitment == h.recovery_commitment
-                        && recovery.body.correlation == *f.correlation
-                        && recovery.body.confirmation_digest == f.confirmation
-                        && recovery.body.intent_digest == f.intent
-                        && recovery.body.proof_digest == h.recovery_commitment,
+                        && p.recovery_commitment == h.recovery_commitment,
                 )
             }
-            (ControlBody::NoDispatchProof(p), ConfirmationOutcomeKind::Confirmed) => check(
-                f.confirmation == Some(digest(c)?)
-                    && p.rejection_digest.is_none()
-                    && f.rev > c.committed_custody_rev,
-            ),
+            (ControlBody::NoDispatchProof(p), ConfirmationOutcomeKind::Confirmed) => {
+                if let Some(recovery) = r.recovery {
+                    self.bind_recovery(h, &f, recovery)?;
+                }
+                check(
+                    f.confirmation == Some(digest(c)?)
+                        && p.rejection_digest.is_none()
+                        && f.rev > c.committed_custody_rev,
+                )
+            }
             (ControlBody::NoDispatchProof(p), ConfirmationOutcomeKind::NeverConfirmed) => check(
                 f.confirmation.is_none()
                     && p.rejection_digest == Some(digest(c)?)
@@ -518,6 +658,7 @@ impl SettlementReceipt {
             &self.correlation == f.correlation
                 && self.confirmation_digest == f.confirmation
                 && self.intent_digest == f.intent
+                && self.start_evidence_digest == f.start_evidence
                 && self.proof_digest == p.proof_digest()?
                 && self.evidence == f.evidence
                 && self.evidence_digest == f.evidence_digest
@@ -573,14 +714,23 @@ pub trait DurableJournal {
         request: &Self::VerifiedControl,
         confirmation: &Self::VerifiedControl,
     ) -> core::result::Result<ConfirmationOutcome, Self::Error>;
-    /// Actual Confirmed + exact D; durable intent before single-use send permit.
+    /// Actual Confirmed + exact original start deadline and cap terms. Persist
+    /// intent and exact signed role7 before issuing the single-use send permit.
     fn record_intent(
         &mut self,
         hold: &Hold,
         intent: &DispatchIntent,
         admission: &Self::VerifiedAdmission,
         confirmation: &Self::VerifiedControl,
+        start: &Self::VerifiedControl,
     ) -> core::result::Result<Self::DispatchPermit, Self::Error>;
+    /// Persist exact role14 wrapper under historical scope. This does not mark
+    /// Running or prove a first effect, and never renews/reissues role7.
+    fn record_barrier(
+        &mut self,
+        hold: &Hold,
+        barrier: &Self::VerifiedControl,
+    ) -> core::result::Result<(), Self::Error>;
     fn mark_dispatched(
         &mut self,
         correlation: &LeaseCorrelation,
@@ -637,7 +787,11 @@ impl WorkerInvocationKey {
     }
 }
 pub enum InvocationOutcome<P> {
-    New(P),
+    /// Exact role14 durable before returning the opaque one-use permit.
+    New {
+        barrier: SignedControl,
+        permit: P,
+    },
     Existing,
     Conflict,
 }
@@ -680,6 +834,13 @@ pub trait NodeCustody {
         owner: &Self::VerifiedOwner,
         admission: &Self::VerifiedAdmission,
     ) -> core::result::Result<InvocationOutcome<Self::InvocationPermit>, Self::Error>;
+    /// Status only under fresh recovery; return the original durable signed
+    /// wrapper, not a re-sign or a new invocation permit. None is not no-effect proof.
+    fn recover_barrier(
+        &self,
+        hold: &Hold,
+        recovery: &Self::VerifiedRecovery,
+    ) -> core::result::Result<Option<SignedControl>, Self::Error>;
     fn cancel(&mut self, command: &Self::VerifiedControl) -> core::result::Result<(), Self::Error>;
     fn quarantine(
         &mut self,
@@ -700,6 +861,10 @@ pub trait InvocationGate {
     type Permit;
     type Error;
     /// Non-reconstructible Node-local permit consumed once under the live gate.
+    /// Recheck start, actual policy/consent, UTC and monotonic cap after all
+    /// callbacks/fsync at the edge of the first effect. For FirstEffectRead,
+    /// mediate the exact fresh read ticket under this same gate. Persist
+    /// acceptance separately from barrier, never reissue after uncertainty.
     fn invoke_once(&mut self, permit: Self::Permit) -> core::result::Result<(), Self::Error>;
 }
 pub trait ReleaseVerifier {
