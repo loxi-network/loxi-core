@@ -10,3 +10,7 @@ original barrier evidence are explicit, not physical authorization. See [the cur
 for the sole wire layout, trust boundaries and offline native/JS/WASM checks.
 The historical documentation and fixture filenames do not denote supported
 protocol alternatives.
+
+Development and QA use the exact Rust 1.100.1 toolchain pinned in
+`rust-toolchain.toml`, including the WASM fixture target. Install it explicitly
+without changing the global default; use locked, offline dependency resolution.
