@@ -2,7 +2,7 @@
 name = "loxi-core"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.100.1"
 license = "MIT"
 description = "Domain-neutral Loxi V1 contracts"
 

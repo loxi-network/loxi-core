@@ -76,19 +76,19 @@ RecoveryBinding fresh Purpose Recovery liga correlation/commitment y presencia e
 
 Fixtures históricos por nombre, sólo formato vigente. `fixtures/check-reference.cjs` codifica independientemente 34 vectores por dominio (68 total) con Node Buffer/crypto, congelados en `fixtures/contract-bytes.txt` y `fixtures/v1-sha256.txt`, incluyendo policy/terms, role14, DataTicket de las tres fases, ResultCommit firmado y evidencia/receipt de cierre. Rust nativo y WASM en Node verifican bytes y SHA256, además 30 casos negativos de codec. Las 26 pruebas históricas se preservan adaptadas al contrato único; 7 nuevas cubren duración/estimate/cap None y horas/días, provider deny y garantías efectivas, exact wrapper role14, fase y cap de 1ms, fresh scope a >5min/24h, publicación y recovery/settlement. Firmas, clocks, observaciones y evidencias sintéticas sólo prueban estructura/correlación; no autenticidad ni mediación física. Las dos regresiones de C2 (role5/7 tras expiry monotónico durante RegistryEvidence.execution) quedan pendientes para C2; no se ejecuta ni altera su candidato aquí.
 
-Reproducir con toolchain existente, sin rustup sync ni downloads:
+Reproducir con el toolchain oficial exacto Rust 1.100.1 ya instalado (pin `rust-toolchain.toml`), sin actualizar el default global ni resolver dependencias nuevas:
 ```sh
-B="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
-export PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc"
+rustc +1.100.1 --version
+cargo +1.100.1 --version
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
 export CARGO_TARGET_DIR="$PWD/target/core-duration"
-"$B/cargo" fmt --check
-"$B/cargo" check --offline --locked --all-targets
-"$B/cargo" test --offline --locked --all-targets -- --test-threads=1
-"$B/cargo" doc --offline --locked --no-deps
+cargo +1.100.1 fmt --check
+cargo +1.100.1 check --offline --locked --all-targets
+cargo +1.100.1 test --offline --locked --all-targets -- --test-threads=1
+cargo +1.100.1 doc --offline --locked --no-deps
 node fixtures/check-reference.cjs
-"$B/cargo" check --offline --locked --target wasm32-unknown-unknown --all-targets
-"$B/cargo" build --offline --locked --target wasm32-unknown-unknown --example wasm_fixture
+cargo +1.100.1 check --offline --locked --target wasm32-unknown-unknown --all-targets
+cargo +1.100.1 build --offline --locked --target wasm32-unknown-unknown --example wasm_fixture
 node fixtures/check-wasm.cjs
 ```
 
